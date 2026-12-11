@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr Loader
 // @namespace    local.imdb.radarr.sonarr.loader
-// @version      1.6.0
+// @version      1.7.0
 // @description  Loads the shared IMDb/TMDB/TVDB-to-Radarr/Sonarr script with private local configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -90,7 +90,7 @@
                 }
                 const url = base.href.replace(/\/$/, '') + '/api/v3/' + (type === 'tv' ? 'series' : 'movie');
                 GM_xmlhttpRequest({
-                    method: 'GET', url, timeout: 10_000,
+                    method: 'GET', url, timeout: 30_000, redirect: 'error', anonymous: true,
                     headers: { 'X-Api-Key': connection.apiKey, Accept: 'application/json' },
                     onload(response) {
                         try {
@@ -131,6 +131,8 @@
             : 'both',
         excludedDomains,
         getTitleType, rememberTitleType, refreshLibrary,
+        // Keep credential entry out of third-party sites. The menu remains available everywhere.
+        configureLibrary: ['127.0.0.1', 'localhost', '[::1]'].includes(hostname) ? configureLibrary : undefined,
         resetTitleCache() { titleTypes = undefined; },
         checkForUpdate: () => checkForSharedCoreUpdate({ manual: true }),
         readLibrary
@@ -375,11 +377,12 @@
         notifyManual(`Ambiguous IMDb results will use ${next}. Reload the page to apply it.`);
     });
 
-    GM_registerMenuCommand('Configure library status', () => {
+    function configureLibrary() {
         const pending = [];
         for (const [type, name] of [['movie', 'Radarr'], ['tv', 'Sonarr']]) {
             const current = LIBRARY_CONNECTIONS[type];
-            const input = window.prompt(`${name} API base URL (blank disables status; its host must be in @connect):`, current.baseUrl);
+            const defaultUrl = current.baseUrl || globalThis.IMDB_RS_CONFIG[type === 'movie' ? 'radarrBaseUrl' : 'sonarrBaseUrl'];
+            const input = window.prompt(`${name} API base URL (blank disables status; its host must be in @connect):`, defaultUrl);
             if (input === null) return;
             const url = input.trim().replace(/\/$/, '');
             if (url) {
@@ -402,7 +405,8 @@
             GM_deleteValue(`imdbRs.library.${type}.cache.v1`);
         }
         notifyManual('Library-status settings saved. Reload the page to apply them.');
-    });
+    }
+    GM_registerMenuCommand('Configure library status', configureLibrary);
 
     function refreshLibrary() {
         // Invalidate pending reads before asking the core to start fresh ones.

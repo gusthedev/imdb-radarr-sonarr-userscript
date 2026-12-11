@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Shared Core)
 // @namespace    shared.imdb.radarr.sonarr
-// @version      5.7.0
+// @version      5.8.0
 // @description  Adds Radarr and Sonarr controls for canonical IMDb, TMDB, and TVDB titles using loader-provided endpoints.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -18,7 +18,7 @@
 (function () {
     'use strict';
 
-    const CORE_VERSION = '5.7.0';
+    const CORE_VERSION = '5.8.0';
     const INSTANCE_KEY = Symbol.for('shared.imdb.radarr.sonarr.instance');
     if (globalThis[INSTANCE_KEY]) return;
 
@@ -129,6 +129,7 @@
             color-scheme: light dark;
         }
         .mdblist-link-wrap { position: relative !important; margin: 4px 0 4px 5px !important; }
+        .mdblist-link-wrap[data-promoted] { display:none !important; }
         .mdblist-btn, .imdb-rs-more {
             all: initial !important;
             --ink: #424b58; --surface: #f3f5f7; --edge: #cbd1d9;
@@ -715,6 +716,7 @@
             if (!exactId(group.reference)) continue;
             for (const type of servicesToCheck(group)) types.add(type);
         }
+        if (force) reconcileShortcut();
         if (typeof loaderConfig.readLibrary !== 'function') return;
         for (const type of types) {
             if (libraryInFlight.has(type)) continue;
@@ -742,6 +744,7 @@
                     } else if (servicesToCheck(group).includes(type)
                         || (group.reference.source === 'imdb' && match(group.reference, type))) renderControl(group);
                 }
+                reconcileShortcut();
             });
         }
     }
@@ -791,7 +794,7 @@
         }
         const header = append(dialog, 'header');
         const link = controlState.get(group.root)?.owner;
-        const title = textWithoutControls(group.pageLevel ? document.querySelector('h1') : link?.querySelector(HEADING) || link);
+        const title = group.heading || textWithoutControls(group.pageLevel ? document.querySelector('h1') : link?.querySelector(HEADING) || link);
         append(header, 'h2', title && title.length <= 100 ? title : 'Title options').id = 'heading';
         append(header, 'button', 'Done').onclick = () => dialog.close();
         const reason = append(dialog, 'p');
@@ -812,6 +815,11 @@
         }
         const footer = append(dialog, 'footer');
         append(footer, 'span', `Core ${CORE_VERSION}`);
+        if (loaderConfig.configureLibrary && ['127.0.0.1', 'localhost', '[::1]'].includes(pageHostname)) {
+            append(footer, 'button', 'Configure library status').onclick = e => {
+                if (e.isTrusted) loaderConfig.configureLibrary();
+            };
+        }
         if (loaderConfig.refreshLibrary && exactId(reference)) {
             append(footer, 'button', 'Refresh status').onclick = e => {
                 if (e.isTrusted) loaderConfig.refreshLibrary();
@@ -841,7 +849,7 @@
         refreshLibraryStatus();
     }
 
-    function createProviderPageControl() {
+    function createProviderPageControl(search = false) {
         const host = document.createElement('div');
         host.id = PAGE_CONTROL_ID;
         host.style.cssText = 'all:initial!important;display:block!important;position:fixed!important;'
@@ -858,6 +866,35 @@
                 .mdblist-btn { min-height:44px !important; }
             }
         `;
+        if (search) {
+            // Leave the Google profile, search and settings buttons accessible.
+            host.style.setProperty('top', 'calc(88px + env(safe-area-inset-top))', 'important');
+            host.dataset.google = 'true';
+            style.textContent += `
+                :host { color-scheme:light dark !important; border-radius:18px !important;
+                    background:Canvas !important; border:1px solid #8885 !important;
+                    box-shadow:0 3px 16px #18233020 !important; }
+                .search-title { display:flex; align-items:center; gap:6px; justify-content:space-between;
+                    color:CanvasText; padding:4px 5px 0 12px; font:600 13px/1.35 system-ui,sans-serif; }
+                .search-title strong, .search-title select { max-width:min(248px,calc(100vw - 96px));
+                    min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+                .search-title select { font:inherit; color:inherit; background:Canvas; border:1px solid #8885;
+                    border-radius:8px; padding:4px; }
+                .search-title button { border:0; border-radius:50%; background:transparent;
+                    color:inherit; width:28px; height:28px; font-size:19px; cursor:pointer; }
+                .search-title button:hover { background:#8882; }
+                .imdb-rs-actions { display:flex !important; justify-content:flex-end;
+                    padding:3px 7px 7px; border:0; box-shadow:none; }
+                @media (pointer:coarse) {
+                    .search-title button { min-width:44px; height:44px; }
+                    .search-title select { min-height:44px; }
+                }
+                @media (max-width:700px) {
+                    :host { top:calc(116px + env(safe-area-inset-top)) !important; }
+                    .mdblist-btn { padding:4px 8px !important; }
+                }
+            `;
+        }
         const control = document.createElement('div');
         control.className = 'imdb-rs-actions';
         shadow.append(style, control);
@@ -881,6 +918,129 @@
         if (details?.group.root === control) details.dialog.close();
         host.dataset.signature = signature;
         configureControl(control, reference, routing, true);
+    }
+
+    // Only promote headings that describe the submitted Google search. Never
+    // treat a snippet, the first arbitrary IMDb link, or a search as an ID.
+    function searchIntent() {
+        if (!isGoogle || location.pathname !== '/search') return null;
+        const params = new URLSearchParams(location.search);
+        if (params.get('tbm') || (params.get('udm') && params.get('udm') !== '14')) return null;
+        const query = (params.get('q') || '').replace(/\bsite:\S+/gi, '').trim();
+        const type = /\b(?:tv movie|movie|film|filme|pel[ií]cula)\b/iu.test(query) ? 'movie'
+            : /\b(?:tv|series|show|s[eé]rie|miniseries)\b/iu.test(query) ? 'tv' : null;
+        const words = normalizeComparableTitle(query.replace(/\b(?:imdb|tmdb|thetvdb|tvdb)(?:\.com)?\b/gi, ' ')
+            .replace(/\b(?:tv movie|tv (?:mini[- ]?series|series|show)|movie|film|filme|pel[ií]cula|tv|series|show|s[eé]rie|miniseries)\b/giu, ' '));
+        return words ? { query, type, words } : null;
+    }
+
+    function searchCandidate(group, intent) {
+        if (!group.heading) return null;
+        const title = group.heading.replace(/\s*[-–—|]\s*(?:IMDb|TMDB|TheTVDB(?:\.com)?|The Movie Database(?: \(TMDB\))?)\s*$/i, '').trim();
+        const base = title.replace(/\s*\((?:(?:TV |Mini|Limited )?(?:Series|Mini[ -]?Series|Show|Movie|Film|Special)\b|(?:19|20)\d\d\b)[^)]*\)?\s*$/i, '');
+        const name = normalizeComparableTitle(base);
+        if (!name || /^(?:imdb|thetvdb|tmdb|tvdb)$/.test(name)) return null;
+        const year = title.slice(base.length).match(/\b(?:19|20)\d{2}\b/)?.[0];
+        const wanted = intent.words === name ? null : intent.words.match(/\b(?:19|20)\d{2}\b/)?.[0];
+        if (wanted && year && wanted !== year) return null;
+        const term = wanted ? intent.words.replace(wanted, '').trim().replace(/ +/g, ' ') : intent.words;
+        if (term !== name && !(term.length >= 5 && (' ' + name + ' ').includes(' ' + term + ' '))) return null;
+        const { types } = decision(group);
+        if (intent.type && !types.includes(intent.type)) return null;
+        const item = types.some(type => match(group.reference, type));
+        // Never give a different year priority just because it is in the library.
+        const rank = (term === name ? 4 : 0) + (wanted && wanted === year ? 2 : 0);
+        return { group, title, year, name, rank, item, types };
+    }
+
+    let shortcut, dismissedQuery;
+    function removeShortcut() {
+        if (!shortcut) return;
+        const { host, root, owner } = shortcut;
+        if (details?.group.root === root) details.dialog.close();
+        owner?.removeAttribute('data-promoted');
+        controls.delete(root);
+        host.remove();
+        shortcut = null;
+    }
+
+    function createShortcut(query) {
+        const host = createProviderPageControl(true);
+        const root = host.shadowRoot.querySelector('.imdb-rs-actions');
+        const bar = document.createElement('div');
+        bar.className = 'search-title';
+        const title = document.createElement('strong');
+        const picker = document.createElement('select');
+        picker.setAttribute('aria-label', 'Choose a title');
+        picker.onchange = () => {
+            shortcut.selected = picker.value;
+            reconcileShortcut();
+        };
+        const close = document.createElement('button');
+        close.type = 'button';
+        close.textContent = '×';
+        close.setAttribute('aria-label', 'Use inline buttons for this search');
+        close.onclick = () => { dismissedQuery = query; removeShortcut(); };
+        bar.append(title, picker, close);
+        root.before(bar);
+        return { host, root, picker, title, query };
+    }
+
+    function reconcileShortcut() {
+        if (!isGoogle) return;
+        const intent = searchIntent();
+        if (shortcut && (!shortcut.host.isConnected || intent?.query !== shortcut.query)) removeShortcut();
+        if (dismissedQuery !== intent?.query) dismissedQuery = null;
+        if (!intent || dismissedQuery) return;
+
+        const candidates = [];
+        let best = -1;
+        for (const group of controls.values()) {
+            if (group.pageLevel || !group.root.isConnected) continue;
+            const candidate = searchCandidate(group, intent);
+            if (!candidate || candidate.rank < best) continue;
+            if (candidate.rank > best) candidates.length = 0;
+            candidates.push(candidate);
+            best = candidate.rank;
+        }
+        if (!candidates.length) { removeShortcut(); return; }
+
+        // Different providers may describe the same release. Keep the exact
+        // library hit when the title, type and release year agree.
+        const releases = new Map();
+        for (const c of candidates) {
+            const ref = c.group.reference;
+            const identity = c.year && c.types.length === 1
+                ? JSON.stringify([c.name, c.year, c.types[0]]) : referenceKey(ref);
+            const previous = releases.get(identity);
+            if (!previous || (c.item && !previous.item)) releases.set(identity, c);
+            else if (previous.group.reference.source === ref.source) releases.set(referenceKey(ref), c);
+        }
+        const choices = new Map([...releases.values()].map(c => [referenceKey(c.group.reference), c]));
+        shortcut ??= createShortcut(intent.query);
+        const { picker, title, root } = shortcut;
+        const current = choices.get(shortcut.selected) || choices.values().next().value;
+        const { group } = current;
+        const options = [...choices].map(([key, c]) => [key, c.title]);
+        const signature = JSON.stringify(options);
+        if (signature !== shortcut.signature) {
+            shortcut.signature = signature;
+            picker.replaceChildren(...options.map(([key, label]) => new Option(label, key)));
+            picker.hidden = options.length === 1;
+            title.hidden = !picker.hidden;
+        }
+        if (title.textContent !== current.title) title.textContent = current.title;
+        const key = referenceKey(group.reference);
+        if (picker.value !== key) picker.value = key;
+        if (shortcut.owner !== group.root) {
+            if (details?.group.root === root) details.dialog.close();
+            shortcut.owner?.removeAttribute('data-promoted');
+            shortcut.owner = group.root;
+            group.root.setAttribute('data-promoted', '');
+        }
+        configureControl(root, group.reference, {
+            types: group.types, check: group.check, reason: group.reason, heading: current.title
+        }, true);
     }
 
     function linksInContainer(container) {
@@ -954,6 +1114,7 @@
                 controlState.get(current)?.owner !== preferred.link) {
                 rememberControl(current, preferred.link, container, signature);
             }
+            if (isGoogle) routing.heading = textWithoutControls(preferred.link.querySelector(HEADING) || preferred.link.closest(HEADING));
             configureControl(current, preferred.reference, routing);
             googleOwners?.set(key, current);
         }
@@ -1012,6 +1173,7 @@
         } finally {
             flipCache = null;
         }
+        reconcileShortcut();
         refreshLibraryStatus();
     }
 
@@ -1157,8 +1319,8 @@
     };
     globalThis.addEventListener?.('popstate', navigate);
     globalThis.addEventListener?.('hashchange', navigate);
-    // Inline buttons depend on DOM changes. Only a provider needs URL-only navigation.
-    for (const name of providerPage ? ['pushState', 'replaceState'] : []) {
+    // Google also changes the submitted query without replacing the document.
+    for (const name of providerPage || isGoogle ? ['pushState', 'replaceState'] : []) {
         const original = globalThis.history?.[name];
         if (typeof original !== 'function') continue;
         try {

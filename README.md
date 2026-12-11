@@ -19,11 +19,11 @@ The loader runs a validated last-known-good cached core immediately, checks this
 
 ## Using the controls
 
-Core 5.7.0 works with existing loaders. Select **Check for shared-core updates now** and reload a result or title page. The script opens a search or an existing title in your app. You still confirm any addition there.
+Core 5.8.0 works with existing loaders. Select **Check for shared-core updates now** and reload a result or title page. The script opens a search or an existing title in your app. You still confirm any addition there.
 
 - A film icon opens Radarr and a TV icon opens Sonarr. A green check means the exact ID matched your library. The options button **…** shows the title, provider ID, reason for the choice, library status and current core version. On an IMDb result you can choose the other service there.
-- On IMDb, TMDB and TVDB, one control appears near the top of the title page. Search results get inline controls. The buttons support keyboard focus, dark mode and larger touch targets.
-- If you use the loader based on version 1.6.0, **… → Check for updates** works directly on the page, including when the userscript menu is hard to reach. Reload after the update. **Refresh status** requests fresh data for exact IDs.
+- On IMDb, TMDB and TVDB, one control appears near the top of the title page. On Google, a matching result moves to a fixed shortcut in the upper right. Use the dropdown to switch between same-name releases or **×** to return to inline buttons for this search. Unrelated results stay inline. The buttons support keyboard focus, dark mode and larger touch targets.
+- If you use the loader based on version 1.6.0 or later, **… → Check for updates** works directly on the page, including when the userscript menu is hard to reach. Reload after the update. **Refresh status** requests fresh data for exact IDs.
 
 To get the new loader features, update the existing Tampermonkey entry once. Preserve its name, namespace, URLs, private exclusions and `@connect` hosts. The core updater leaves your local loader alone.
 
@@ -42,7 +42,7 @@ The new loader remembers up to 500 confirmed IMDb IDs, their type and a timestam
 - `ambiguousImdbBehavior` accepts `both`, `radarr`, or `sonarr`. Use the Tampermonkey menu to cycle between them.
 - `excludedDomains` skips the listed domains and their subdomains.
 
-No API keys are needed for add-screen buttons. Optional library status requires your own API connections: add the API hosts to the private loader's `@connect` entries, then use **Configure library status** in the Tampermonkey menu and reload. Use addresses reachable from the browser's computer. Keep real URLs and keys out of this repository.
+No API keys are needed for add-screen buttons. Optional library status requires your own API connections: add the API hosts to the private loader's `@connect` entries, then use **Configure library status** in the Tampermonkey menu and reload. With loader 1.7.0 or later, the same setup is available under **…** on a trusted local page served from a loopback address that contains a title link. Use addresses reachable from the browser’s computer. Keep real URLs and keys out of this repository.
 
 Library checks use GET only, coalesce concurrent requests, cache compact results for five minutes, and back off for one minute after failures. Exact IMDb/TMDB/TVDB IDs can show “In Radarr/Sonarr” and open the existing title. Slug-only references and offline/login responses never claim a title is absent. **Refresh library status** clears cached results and failure backoff, starts fresh requests for displayed services, and ignores older pending responses. API keys stay in private Tampermonkey storage; the core receives only compact library metadata.
 
