@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Shared Core)
 // @namespace    shared.imdb.radarr.sonarr
-// @version      5.8.2
+// @version      5.8.3
 // @description  Adds Radarr and Sonarr controls for canonical IMDb, TMDB, and TVDB titles using loader-provided endpoints.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -18,7 +18,7 @@
 (function () {
     'use strict';
 
-    const CORE_VERSION = '5.8.2';
+    const CORE_VERSION = '5.8.3';
     const INSTANCE_KEY = Symbol.for('shared.imdb.radarr.sonarr.instance');
     if (globalThis[INSTANCE_KEY]) return;
 
@@ -84,6 +84,7 @@
     const providerPage = isMediaProviderDomain(pageHostname);
     // Inline controls only run off-provider, where title links include a provider host.
     const LINK_SELECTOR = 'a[href*="imdb.com/title/"], a[href*="themoviedb.org/"], a[href*="thetvdb.com/"]';
+    const TITLE_HINTS = 'a[href*="wikipedia.org/wiki/"], a[href*="tv.apple.com/"]';
     const PEERS = 'a[href*="themoviedb.org/"], a[href*="thetvdb.com/"]';
     const CONTROL_SELECTOR = '.mdblist-link-wrap[data-imdb-rs-control="true"]';
     const PAGE_CONTROL_ID = 'imdb-rs-page-control';
@@ -593,8 +594,9 @@
     const serviceNames = { movie: 'Radarr', tv: 'Sonarr' };
     const services = ['movie', 'tv'];
     function exactId(reference) {
-        return reference.source === 'imdb' || (reference.source === 'tmdb' || reference.type === 'tv')
-            && /^\d+$/.test(reference.id);
+        if (reference.source === 'imdb') return true;
+        const numericId = reference.source === 'tmdb' || (reference.source === 'tvdb' && reference.type === 'tv');
+        return numericId && /^\d+$/.test(reference.id);
     }
 
     function match(reference, type) {
@@ -602,6 +604,7 @@
     }
 
     function decision({ reference, types, reason }) {
+        if (reference.source === 'search') return { types, reason };
         if (reference.type) return { types, reason: reference.parent ? 'Parent series on IMDb' : 'Title page or provider URL' };
         const matches = services.filter(type => match(reference, type));
         if (matches.length) return { types: matches, reason: 'Exact IMDb ID in your library' };
@@ -801,7 +804,7 @@
         append(header, 'button', 'Done').onclick = () => dialog.close();
         const reason = append(dialog, 'p');
         const reference = group.reference;
-        const provider = { imdb: 'IMDb', tmdb: 'TMDB', tvdb: 'TVDB' }[reference.source];
+        const provider = { imdb: 'IMDb', tmdb: 'TMDB', tvdb: 'TVDB', search: 'Title search' }[reference.source];
         append(dialog, 'p', `${provider} · ${reference.id}`);
         const rows = [];
         for (const type of reference.type ? [reference.type] : services) {
@@ -979,6 +982,39 @@
         return { group, title, year, name, rank, item, types };
     }
 
+    // Some Google layouts omit the providers. Only offer a search when the
+    // submitted type and title agree with an independently typed result URL.
+    let hintLinks;
+    function titleSearchCandidate({ type, words }) {
+        if (!type) return null;
+        hintLinks ??= document.querySelectorAll(TITLE_HINTS);
+        for (const link of hintLinks) {
+            let url, path;
+            try {
+                url = new URL(link.href);
+                path = decodeURIComponent(url.pathname);
+            } catch { continue; }
+            if (!/^https?:$/.test(url.protocol)) continue;
+            let title;
+            if (isDomainOrSubdomain(url.hostname, 'wikipedia.org')) {
+                const page = path.replace(/_/g, ' ').match(/^\/wiki\/([^/]+?) \((?:(?:19|20)\d{2} )?(TV series|television series|TV miniseries|film)\)$/i);
+                if (!page || (page[2].toLowerCase() === 'film' ? 'movie' : 'tv') !== type) continue;
+                title = page[1];
+            } else if (url.hostname === 'tv.apple.com') {
+                const page = path.match(/^\/(?:[a-z]{2}\/)?(show|movie)\/([^/]+)\/umc\.cmc\.[a-z0-9]+\/?$/i);
+                if (!page || (page[1].toLowerCase() === 'show' ? 'tv' : 'movie') !== type) continue;
+                title = page[2].replace(/-/g, ' ');
+                const heading = textWithoutControls(link.querySelector(HEADING) || link)
+                    .replace(/^watch\s+/i, '').replace(/\s*[-–—|]\s*apple tv\+?$/i, '');
+                if (normalizeComparableTitle(heading) === normalizeComparableTitle(title)) title = heading;
+            } else continue;
+            if (normalizeComparableTitle(title) !== words) continue;
+            const reference = { source: 'search', id: title, type, term: title };
+            return { title, group: { reference, types: [type], check: [], reason: 'Title and type match your Google search' } };
+        }
+        return null;
+    }
+
     let shortcut, dismissedQuery;
     function removeShortcut() {
         if (!shortcut) return;
@@ -1005,11 +1041,10 @@
         const close = document.createElement('button');
         close.type = 'button';
         close.textContent = '×';
-        close.setAttribute('aria-label', 'Use inline buttons for this search');
         close.onclick = () => { dismissedQuery = query; removeShortcut(); };
         bar.append(title, picker, close);
         root.before(bar);
-        return { host, root, picker, title, query };
+        return { host, root, picker, title, close, query };
     }
 
     function reconcileShortcut() {
@@ -1029,7 +1064,11 @@
             candidates.push(candidate);
             best = candidate.rank;
         }
-        if (!candidates.length) { removeShortcut(); return; }
+        if (!candidates.length) {
+            const fallback = titleSearchCandidate(intent);
+            if (!fallback) { removeShortcut(); return; }
+            candidates.push(fallback);
+        }
 
         // Different providers may describe the same release. Keep the exact
         // library hit when the title, type and release year agree.
@@ -1051,6 +1090,7 @@
         const signature = JSON.stringify(options);
         if (signature !== shortcut.signature) {
             shortcut.signature = signature;
+            shortcut.close.setAttribute('aria-label', group.root ? 'Use inline buttons for this search' : 'Dismiss title search');
             picker.replaceChildren(...options.map(([key, label]) => new Option(label, key)));
             picker.hidden = options.length === 1;
             title.hidden = !picker.hidden;
@@ -1062,7 +1102,7 @@
             if (details?.group.root === root) details.dialog.close();
             shortcut.owner?.removeAttribute('data-promoted');
             shortcut.owner = group.root;
-            group.root.setAttribute('data-promoted', '');
+            group.root?.setAttribute('data-promoted', '');
         }
         const useQueryType = intent.type && group.types.length === 2;
         configureControl(root, group.reference, {
@@ -1186,7 +1226,11 @@
         } else {
             for (const root of roots) collectContainers(root, containers);
         }
-        if (!containers.size && !controls.size) return;
+        if (isGoogle && roots.includes(document)) hintLinks = null;
+        if (!containers.size && controls.size === (shortcut ? 1 : 0)) {
+            if (isGoogle) reconcileShortcut();
+            return;
+        }
         const googleOwners = isGoogle ? new Map() : null;
         if (googleOwners) {
             for (const wrapper of document.querySelectorAll(CONTROL_SELECTOR)) {
@@ -1272,6 +1316,11 @@
                     continue;
                 }
                 if (!isAnchorNode(target)) continue;
+                if (hintLinks && mutation.attributeName === 'href' && (target.matches(TITLE_HINTS)
+                    || /wikipedia\.org\/wiki\/|tv\.apple\.com\//.test(mutation.oldValue || ''))) {
+                    hintLinks = null;
+                    queueRoot(target);
+                }
                 const wasMedia = mutation.attributeName === 'href' && /imdb\.com\/title\/|themoviedb\.org\/|thetvdb\.com\//.test(mutation.oldValue || '');
                 if (!target.matches(LINK_SELECTOR) && !wasMedia) continue;
                 if (mutation.attributeName === 'href') {
@@ -1283,6 +1332,10 @@
                 continue;
             }
             const heading = target?.closest?.(HEADING);
+            if (hintLinks && mutation.type === 'childList' && changed.some(node => touchesSelector(node, TITLE_HINTS))) {
+                hintLinks = null;
+                queueRoot(target);
+            }
             const peer = target?.closest?.(PEERS);
             if (usePeers && (peer || heading?.querySelector(PEERS) || changed.some(node => touchesSelector(node, PEERS)))) {
                 peerIndexDirty = true;

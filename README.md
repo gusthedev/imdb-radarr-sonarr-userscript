@@ -23,6 +23,7 @@ Core 5.8.0 works with existing loaders. Select **Check for shared-core updates n
 
 - A film icon opens Radarr and a TV icon opens Sonarr. A green check means the exact ID matched your library. The options button **…** shows the title, provider ID, reason for the choice, library status and current core version. On an IMDb result you can choose the other service there.
 - On IMDb, TMDB and TVDB, one control appears near the top of the title page. On Google, a matching result moves to a fixed shortcut in the upper right. Use the dropdown to switch between same-name releases or **×** to return to inline buttons for this search. Unrelated results stay inline. The buttons support keyboard focus, dark mode and larger touch targets.
+- If Google omits the provider result, an explicit TV or movie search can still show **Search Sonarr** or **Search Radarr** when a Wikipedia or Apple TV link confirms the same title and type. This shortcut searches by name. A green check requires an exact library ID.
 - If you use the loader based on version 1.6.0 or later, **… → Check for updates** works directly on the page, including when the userscript menu is hard to reach. Reload after the update. **Refresh status** requests fresh data for exact IDs.
 
 To get the new loader features, update the existing Tampermonkey entry once. Preserve its name, namespace, URLs, private exclusions and `@connect` hosts. The core updater leaves your local loader alone.

@@ -753,3 +753,99 @@ test('Google keeps exact titles ahead of reordered partial matches, including af
     await h.settle();
     assert.equal(shortcut(d).querySelector('strong').textContent, 'City of God (2002)');
 });
+
+test('Neuromancer TV searches use a matching title page when Google omits IMDb, then upgrade to the exact Sonarr record', async t => {
+    const requests = [];
+    const h = setup(t, '<a href="https://en.wikipedia.org/wiki/Neuromancer_(TV_series)"><h3>Neuromancer (TV series)</h3></a>',
+        'https://www.google.com/search?q=neuromancer+tv', { readLibrary: async type => {
+            requests.push(type);
+            return { state: 'ready', rows: [{ imdbId: 'tt31512174', titleSlug: 'neuromancer' }] };
+        } });
+    await h.settle();
+    const d = h.w.document;
+    const root = shortcut(d);
+    assert.ok(root, 'offer a title search even without a provider ID');
+    assert.deepEqual(actions(root), ['Search Sonarr']);
+    assert.equal(root.querySelector('strong').textContent, 'Neuromancer');
+    assert.equal(d.querySelector('.mdblist-link-wrap'), null);
+    assert.deepEqual(requests, []);
+    let opened;
+    h.w.open = url => { opened = url; };
+    root.querySelector('.mdblist-btn').click();
+    assert.equal(opened, 'https://sonarr.example.com/add/new?term=Neuromancer');
+
+    d.body.insertAdjacentHTML('beforeend', result('Neuromancer (TV Series 2027– )', 'tt31512174'));
+    await h.settle();
+    assert.equal(shortcut(d), root);
+    assert.deepEqual(actions(root), ['✓ In Sonarr']);
+    assert.deepEqual(requests, ['tv']);
+    root.querySelector('.mdblist-btn').click();
+    assert.equal(opened, 'https://sonarr.example.com/series/neuromancer');
+    d.querySelector('article').remove();
+    await h.settle();
+    assert.deepEqual(actions(root), ['Search Sonarr']);
+    d.querySelector('a').remove();
+    await h.settle();
+    assert.equal(shortcut(d), undefined);
+});
+
+test('a late Apple TV show link can support a Google shortcut but cannot create a green check or survive a new query', async t => {
+    const h = setup(t, '', 'https://www.google.com/search?q=neuromancer+tv+show');
+    const d = h.w.document;
+    await h.settle();
+    assert.equal(shortcut(d), undefined);
+    d.body.insertAdjacentHTML('beforeend', '<a href="https://tv.apple.com/us/show/neuromancer/umc.cmc.123"><h3>Watch Neuromancer</h3></a>');
+    await h.settle();
+    assert.deepEqual(actions(shortcut(d)), ['Search Sonarr']);
+    assert.equal(shortcut(d).querySelector('strong').textContent, 'Neuromancer');
+    h.w.history.replaceState({}, '', '/search?q=another+tv+show');
+    await h.settle();
+    assert.equal(shortcut(d), undefined);
+});
+
+test('title-only fallback handles a film link added by href and respects dismissal', async t => {
+    const h = setup(t, '<a>Arrival</a>', 'https://www.google.com/search?q=arrival+movie');
+    const d = h.w.document;
+    const a = d.querySelector('a');
+    a.href = 'https://en.wikipedia.org/wiki/Arrival_(2016_film)';
+    await h.settle();
+    assert.deepEqual(actions(shortcut(d)), ['Search Radarr']);
+    let opened;
+    h.w.open = url => { opened = url; };
+    shortcut(d).querySelector('.mdblist-btn').click();
+    assert.equal(opened, 'https://radarr.example.com/add/new?term=Arrival');
+    a.href = 'https://example.com/';
+    await h.settle();
+    assert.equal(shortcut(d), undefined);
+    a.href = 'https://tv.apple.com/us/movie/arrival/umc.cmc.abc';
+    await h.settle();
+    shortcut(d).querySelector('[aria-label="Dismiss title search"]').click();
+    d.body.insertAdjacentHTML('beforeend', result('Arrival (2016)'));
+    await h.settle();
+    assert.equal(shortcut(d), undefined);
+    assert.ok(d.querySelector('.mdblist-link-wrap:not([data-promoted])'));
+});
+
+test('numeric TV titles are search terms, never library IDs', async t => {
+    let requests = 0;
+    const h = setup(t, '<a href="https://en.wikipedia.org/wiki/24_(TV_series)">24</a>',
+        'https://www.google.com/search?q=24+tv', { readLibrary: async () => { requests++; } });
+    await h.settle();
+    assert.deepEqual(actions(shortcut(h.w.document)), ['Search Sonarr']);
+    assert.equal(requests, 0);
+});
+
+test('title-only fallback requires an explicit type and an exact, independent matching source', async t => {
+    for (const [q, link] of [
+        ['neuromancer+tv', 'https://en.wikipedia.org/wiki/Neuromancer'],
+        ['neuromancer+tv', 'https://en.wikipedia.org/wiki/Neuromancer_(film)'],
+        ['neuromancer+tv', 'https://example.org/?url=https://tv.apple.com/us/show/neuromancer/umc.cmc.123'],
+        ['neuromancer+tv', 'https://tv.apple.com/us/show/neuromancer-aftershow/umc.cmc.321'],
+        ['neuromancer', 'https://en.wikipedia.org/wiki/Neuromancer_(TV_series)'],
+        ['neuromancer+tv&udm=2', 'https://en.wikipedia.org/wiki/Neuromancer_(TV_series)']
+    ]) {
+        const h = setup(t, '<a href="' + link + '"><h3>Neuromancer</h3></a>', 'https://www.google.com/search?q=' + q);
+        await h.settle();
+        assert.equal(shortcut(h.w.document), undefined, link);
+    }
+});
