@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Shared Core)
 // @namespace    shared.imdb.radarr.sonarr
-// @version      5.8.1
+// @version      5.8.2
 // @description  Adds Radarr and Sonarr controls for canonical IMDb, TMDB, and TVDB titles using loader-provided endpoints.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -18,7 +18,7 @@
 (function () {
     'use strict';
 
-    const CORE_VERSION = '5.8.1';
+    const CORE_VERSION = '5.8.2';
     const INSTANCE_KEY = Symbol.for('shared.imdb.radarr.sonarr.instance');
     if (globalThis[INSTANCE_KEY]) return;
 
@@ -948,13 +948,29 @@
         return { title: label, name, year };
     }
 
+    function matchesTitleWords(name, term) {
+        if (name === term) return true;
+        if (term.length < 5 || term.length > name.length) return false;
+        if ((' ' + name + ' ').includes(' ' + term + ' ')) return true;
+        // A title followed by the performer's first name can appear in the
+        // opposite order in a heading. Require every word in that one title.
+        if (!term.includes(' ')) return false;
+        const remaining = name.split(' ');
+        for (const word of term.split(' ')) {
+            const index = remaining.indexOf(word);
+            if (index === -1) return false;
+            remaining.splice(index, 1);
+        }
+        return true;
+    }
+
     function searchCandidate(group, intent) {
         if (!group.searchTitle) return null;
         const { title, name, year } = group.searchTitle;
         const wanted = intent.words === name ? null : intent.words.match(/\b(?:19|20)\d{2}\b/)?.[0];
         if (wanted && year && wanted !== year) return null;
         const term = wanted ? intent.words.replace(wanted, '').trim().replace(/ +/g, ' ') : intent.words;
-        if (term !== name && !(term.length >= 5 && (' ' + name + ' ').includes(' ' + term + ' '))) return null;
+        if (!matchesTitleWords(name, term)) return null;
         const { types } = decision(group);
         if (intent.type && !types.includes(intent.type)) return null;
         const item = types.some(type => match(group.reference, type));

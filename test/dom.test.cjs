@@ -716,3 +716,40 @@ test('an explicit Google movie query can narrow ambiguous IMDb results until a l
     assert.equal(shortcut(h.w.document), undefined);
     assert.deepEqual(actions(h.w.document), ['✓ In Sonarr']);
 });
+
+test('Google matches reordered title and performer words against a single complete heading', async t => {
+    const h = setup(t, result('God Forbid (2022)', 'tt11') + result('Gianmarco Soresi: God Forbid (2026)', 'tt22'),
+        'https://www.google.com/search?q=god+forbid+gianmarco', {
+            readLibrary: async type => ({ state: 'ready', rows: type === 'movie'
+                ? [{ imdbId: 'tt22', titleSlug: 'gianmarco-soresi-god-forbid' }] : [] })
+        });
+    await h.settle();
+    const d = h.w.document;
+    const root = shortcut(d);
+    assert.ok(root, 'the reordered search needs a shortcut');
+    assert.equal(root.querySelector('strong').textContent, 'Gianmarco Soresi: God Forbid (2026)');
+    assert.deepEqual(actions(root), ['✓ In Radarr']);
+    assert.equal(d.querySelectorAll('[data-promoted]').length, 1);
+    assert.ok(d.querySelector('article:last-of-type [data-promoted]'));
+    let opened;
+    h.w.open = url => { opened = url; };
+    root.querySelector('.mdblist-btn').click();
+    assert.equal(opened, 'https://radarr.example.com/movie/gianmarco-soresi-god-forbid');
+    for (const q of ['god+forbid+gian', 'god+forbid+gianmarco+2022', 'god+forbid+gianmarco+trailer', 'god+god+gianmarco']) {
+        h.w.history.replaceState({}, '', '/search?q=' + q);
+        await h.settle();
+        assert.equal(shortcut(d), undefined, q);
+        assert.equal(d.querySelector('[data-promoted]'), null);
+    }
+});
+
+test('Google keeps exact titles ahead of reordered partial matches, including after a heading changes', async t => {
+    const h = setup(t, result('City of God (2002)', 'tt1') + result('God City (2012)', 'tt2'),
+        'https://www.google.com/search?q=god+city');
+    await h.settle();
+    const d = h.w.document;
+    assert.equal(shortcut(d).querySelector('strong').textContent, 'God City (2012)');
+    d.querySelector('article:last-of-type h3').textContent = 'City Limits';
+    await h.settle();
+    assert.equal(shortcut(d).querySelector('strong').textContent, 'City of God (2002)');
+});
