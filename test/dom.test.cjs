@@ -617,7 +617,7 @@ test('year and full provider suffix distinguish same-name movies and shows', asy
 const shortcut = d => d.querySelector('#imdb-rs-page-control[data-google]')?.shadowRoot;
 test('a Google series shortcut shares the lookup, shows the exact hit and restores inline controls when dismissed', async t => {
     let complete, requests = 0, opened;
-    const h = setup(t, result('Nocturne (TV Series 2026– ) - IMDb', 'tt26598805'),
+    const h = setup(t, result('Nocturne (TV Series 2026', 'tt26598805'),
         'https://www.google.com/search?q=Nocturne+TV+Series+IMDb', {
             readLibrary: () => new Promise(resolve => { requests++; complete = resolve; })
         });
@@ -627,7 +627,7 @@ test('a Google series shortcut shares the lookup, shows the exact hit and restor
     assert.ok(root);
     const button = root.querySelector('.mdblist-btn');
     assert.equal(button.textContent, 'Add to Sonarr');
-    assert.match(root.querySelector('strong').textContent, /Nocturne/);
+    assert.equal(root.querySelector('strong').textContent, 'Nocturne (2026)');
     assert.ok(d.querySelector('article [data-promoted]'));
     assert.equal(requests, 1);
     complete({ state: 'ready', rows: [{ imdbId:'tt26598805', titleSlug:'nocturne' }] });
@@ -652,6 +652,7 @@ test('same-name Google releases have a working picker and year-specific queries 
     const d = h.w.document;
     const picker = shortcut(d).querySelector('select');
     assert.equal(picker.options.length, 2);
+    assert.deepEqual([...picker.options].map(o => o.textContent), ['Nocturne (2026)', 'Nocturne (2019)']);
     assert.equal(picker.hidden, false);
     picker.selectedIndex = 1;
     picker.dispatchEvent(new h.w.Event('change'));
@@ -701,4 +702,17 @@ test('unrelated queries, conflicting years, image search and off-Google pages st
         assert.equal(shortcut(h.w.document), undefined, url);
         assert.equal(h.w.document.querySelector('[data-promoted]'), null);
     }
+});
+
+test('an explicit Google movie query can narrow ambiguous IMDb results until a library ID proves otherwise', async t => {
+    let complete;
+    const h = setup(t, result('God Forbid (2022)', 'tt77'), 'https://www.google.com/search?q=God+Forbid+movie',
+        { readLibrary: type => type === 'tv' ? new Promise(resolve => { complete = resolve; }) : { state:'ready', rows:[] } });
+    await h.settle();
+    const root = shortcut(h.w.document);
+    assert.deepEqual(actions(root), ['Add to Radarr']);
+    complete({ state:'ready', rows:[{ imdbId:'tt77', titleSlug:'series' }] });
+    await h.settle();
+    assert.equal(shortcut(h.w.document), undefined);
+    assert.deepEqual(actions(h.w.document), ['✓ In Sonarr']);
 });
