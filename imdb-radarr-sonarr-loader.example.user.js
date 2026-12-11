@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr Loader
 // @namespace    local.imdb.radarr.sonarr.loader
-// @version      1.5.5
+// @version      1.6.0
 // @description  Loads the shared IMDb/TMDB/TVDB-to-Radarr/Sonarr script with private local configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -25,8 +25,32 @@
 (function () {
     'use strict';
 
+    const excludedDomains = ['example.com'];
     const hostname = location.hostname.toLowerCase().replace(/\.$/, '');
-    if (['x.com', 'twitter.com'].some(domain => hostname === domain || hostname.endsWith(`.${domain}`))) return;
+    if (['x.com', 'twitter.com', ...excludedDomains].some(value => {
+        const domain = value.toLowerCase().replace(/^\.+|\.+$/g, '');
+        return domain && (hostname === domain || hostname.endsWith('.' + domain));
+    })) return;
+
+    // These are supplied only by the trusted core on an IMDb title page.
+    const TYPE_KEY = 'imdbRs.titleTypes.v1';
+    const TYPE_TTL = 90 * 24 * 60 * 60_000;
+    let titleTypes;
+    function getTitleType(id) {
+        titleTypes ??= GM_getValue(TYPE_KEY, {});
+        const entry = titleTypes?.[id];
+        if (entry && Date.now() - entry.at < TYPE_TTL && Date.now() >= entry.at) return entry.type;
+    }
+
+    function rememberTitleType(id, type) {
+        if (!/^(?:.+\.)?imdb\.com$/.test(hostname) || !/^tt\d+$/.test(id) || !['movie', 'tv'].includes(type)) return;
+        const now = Date.now();
+        const entries = Object.entries(GM_getValue(TYPE_KEY, {}) || {})
+            .filter(([key, row]) => key !== id && row?.at <= now && now - row.at < TYPE_TTL);
+        titleTypes = Object.fromEntries(entries.slice(-499));
+        titleTypes[id] = { type, at: now };
+        GM_setValue(TYPE_KEY, titleTypes);
+    }
 
     const AMBIGUOUS_BEHAVIOR_KEY = 'imdbRsLoader.ambiguousBehavior.v1';
     const storedAmbiguousBehavior = GM_getValue(AMBIGUOUS_BEHAVIOR_KEY, 'both');
@@ -48,7 +72,7 @@
         const cached = GM_getValue(cacheKey, null);
         if (cached?.baseUrl === connection.baseUrl && Array.isArray(cached.rows)
             && Date.now() - cached.at >= 0 && Date.now() - cached.at < LIBRARY_TTL) {
-            return Promise.resolve({ state: 'ready', rows: cached.rows });
+            return Promise.resolve({ state: 'ready', rows: cached.rows, at: cached.at });
         }
         if (Date.now() - (libraryFailures.get(type) || 0) < 60_000) {
             return Promise.resolve({ state: 'unavailable' });
@@ -105,7 +129,10 @@
         ambiguousImdbBehavior: ['both', 'radarr', 'sonarr'].includes(storedAmbiguousBehavior)
             ? storedAmbiguousBehavior
             : 'both',
-        excludedDomains: ['example.com'],
+        excludedDomains,
+        getTitleType, rememberTitleType, refreshLibrary,
+        resetTitleCache() { titleTypes = undefined; },
+        checkForUpdate: () => checkForSharedCoreUpdate({ manual: true }),
         readLibrary
     });
 
@@ -200,13 +227,14 @@
     }
 
     function startCachedCore() {
-        const { primary, fallback } = readCachedSources();
+        const primary = readCachedSource(STORAGE.source, 'shared core');
         if (primary && executeSharedCore(primary)) return;
         if (primary) {
             GM_deleteValue(STORAGE.source);
             GM_deleteValue(STORAGE.etag);
         }
-        if (fallback && executeSharedCore(fallback)) {
+        const fallback = readCachedSource(STORAGE.fallbackSource, 'fallback core');
+        if (fallback && fallback !== primary && executeSharedCore(fallback)) {
             GM_setValue(STORAGE.source, fallback);
             GM_deleteValue(STORAGE.fallbackSource);
             GM_deleteValue(STORAGE.etag);
@@ -241,7 +269,7 @@
 
         const { primary, fallback } = readCachedSources();
         const previousSource = primary || fallback;
-        const etag = primary ? GM_getValue(STORAGE.etag, '') : '';
+        const etag = !manual && primary ? GM_getValue(STORAGE.etag, '') : '';
         const headers = {
             Accept: 'application/vnd.github.raw+json',
             'X-GitHub-Api-Version': '2022-11-28',
@@ -334,47 +362,57 @@
             `Active: ${globalThis[INSTANCE_KEY]?.version || (activeSource ? sharedCoreVersion(activeSource) : 'none')}`,
             `Cached: ${primary ? sharedCoreVersion(primary) : 'none'}`,
             `Rollback: ${fallback ? sharedCoreVersion(fallback) : 'none'}`,
-            `Ambiguous IMDb: ${globalThis.IMDB_RS_CONFIG.ambiguousImdbBehavior}`,
+            `Ambiguous IMDb: ${GM_getValue(STORAGE.ambiguousBehavior, globalThis.IMDB_RS_CONFIG.ambiguousImdbBehavior)}`,
             `Last update check: ${lastAttempt ? new Date(lastAttempt).toLocaleString() : 'never'}`
         ].join('\n'));
     });
 
     GM_registerMenuCommand('Cycle ambiguous IMDb action', () => {
         const values = ['both', 'radarr', 'sonarr'];
-        const current = globalThis.IMDB_RS_CONFIG.ambiguousImdbBehavior;
+        const current = GM_getValue(STORAGE.ambiguousBehavior, globalThis.IMDB_RS_CONFIG.ambiguousImdbBehavior);
         const next = values[(values.indexOf(current) + 1) % values.length];
         GM_setValue(STORAGE.ambiguousBehavior, next);
         notifyManual(`Ambiguous IMDb results will use ${next}. Reload the page to apply it.`);
     });
 
     GM_registerMenuCommand('Configure library status', () => {
+        const pending = [];
         for (const [type, name] of [['movie', 'Radarr'], ['tv', 'Sonarr']]) {
             const current = LIBRARY_CONNECTIONS[type];
-            const baseUrl = window.prompt(`${name} API base URL (blank disables status; its host must be in @connect):`, current.baseUrl);
-            if (baseUrl === null) return;
-            if (baseUrl.trim()) {
+            const input = window.prompt(`${name} API base URL (blank disables status; its host must be in @connect):`, current.baseUrl);
+            if (input === null) return;
+            const url = input.trim().replace(/\/$/, '');
+            if (url) {
                 try {
-                    const parsed = new URL(baseUrl.trim());
+                    const parsed = new URL(url);
                     if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) throw new Error();
                 } catch { notifyManual('Use an HTTP(S) base URL without credentials, query, or fragment.'); return; }
             }
-            const key = baseUrl.trim() ? window.prompt(`${name} API key (stored only in Tampermonkey):`, '') : '';
+            const keep = url === current.baseUrl && current.apiKey;
+            const key = url ? window.prompt(`${name} API key${keep ? ' (blank keeps current key)' : ''}:`, '') : '';
             if (key === null) return;
-            GM_setValue(`imdbRs.library.${type}.url`, baseUrl.trim().replace(/\/$/, ''));
-            GM_setValue(`imdbRs.library.${type}.key`, key.trim());
+            const apiKey = key.trim() || keep || '';
+            if (url && !apiKey) { notifyManual(`Enter a key for the new ${name} address. Nothing saved.`); return; }
+            if (url !== current.baseUrl || apiKey !== current.apiKey) pending.push({ type, url, apiKey });
+        }
+        // Cancel at any prompt leaves both services untouched.
+        for (const { type, url, apiKey } of pending) {
+            GM_setValue(`imdbRs.library.${type}.url`, url);
+            GM_setValue(`imdbRs.library.${type}.key`, apiKey);
             GM_deleteValue(`imdbRs.library.${type}.cache.v1`);
         }
         notifyManual('Library-status settings saved. Reload the page to apply them.');
     });
 
-    GM_registerMenuCommand('Refresh library status', () => {
+    function refreshLibrary() {
         // Invalidate pending reads before asking the core to start fresh ones.
         libraryGeneration++;
         libraryRequests.clear();
         for (const type of ['movie', 'tv']) GM_deleteValue(`imdbRs.library.${type}.cache.v1`);
         libraryFailures.clear();
         globalThis[INSTANCE_KEY]?.refreshLibraryStatus?.();
-    });
+    }
+    GM_registerMenuCommand('Refresh library status', refreshLibrary);
 
     startCachedCore();
 

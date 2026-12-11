@@ -57,7 +57,9 @@ test('shared core metadata allows IMDb title pages', () => {
 test('provider page control is isolated from host hover styles', () => {
     assert.match(sharedCoreSource, /attachShadow\(\{ mode: 'open' \}\)/);
     assert.match(sharedCoreSource, /document\.documentElement\.appendChild\(host\)/);
-    assert.match(sharedCoreSource, /button:hover \{ background: #eee; filter: none; opacity: 1; visibility: visible; \}/);
+    assert.match(sharedCoreSource, /style\.textContent = controlCSS \+/);
+    assert.match(sharedCoreSource, /pointer: coarse/);
+    assert.match(sharedCoreSource, /min-height: 44px !important/);
 });
 
 test('search-result hover avoids Safari filter compositing', () => {

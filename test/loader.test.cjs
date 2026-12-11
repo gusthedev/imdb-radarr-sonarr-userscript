@@ -179,6 +179,10 @@ test('ambiguous IMDb preference cycles and persists', () => {
     harness.menus.get('Cycle ambiguous IMDb action')();
     assert.equal(harness.storage.get(STORAGE.ambiguous), 'radarr');
     assert.match(harness.alerts.at(-1), /radarr/);
+    harness.menus.get('Cycle ambiguous IMDb action')();
+    assert.equal(harness.storage.get(STORAGE.ambiguous), 'sonarr');
+    harness.menus.get('Show shared-core status')();
+    assert.match(harness.alerts.at(-1), /Ambiguous IMDb: sonarr/);
 });
 
 test('network failure retains the cached core', () => {
@@ -235,7 +239,9 @@ test('library requests are read-only, coalesced, sanitized, and cached across pa
     assert.equal(result.rows[0].path, undefined);
     assert.equal(result.rows[0].apiKey, undefined);
     const next = runLoader({ storageValues: Object.fromEntries(harness.storage) });
-    assert.equal((await next.context.IMDB_RS_CONFIG.readLibrary('movie')).state, 'ready');
+    const cached = await next.context.IMDB_RS_CONFIG.readLibrary('movie');
+    assert.equal(cached.state, 'ready');
+    assert.equal(cached.at, harness.storage.get('imdbRs.library.movie.cache.v1').at);
     assert.equal(next.requests.length, 0);
 });
 
@@ -269,7 +275,75 @@ test('manual refresh replaces pending loader reads and prevents stale cache writ
 });
 
 test('warm startup validates cached source only once', () => {
-    const h = runLoader({ storageValues: { [STORAGE.source]: core('9.0.0'), [STORAGE.lastAttempt]: Date.now() } });
+    const h = runLoader({ storageValues: { [STORAGE.source]: core('9.0.0'), [STORAGE.fallback]: core('8.9.0'),
+        [STORAGE.lastAttempt]: Date.now() } });
     assert.equal(h.syntaxChecks(), 1);
     assert.equal(h.requests.length, 0);
+});
+
+test('excluded sites skip all loader work and preserve the good cached core', () => {
+    const source = core('5.6.13');
+    const h = runLoader({ hostname: 'www.example.com.', storageValues: { [STORAGE.source]: source } });
+    assert.equal(h.syntaxChecks(), 0);
+    assert.equal(h.requests.length, 0);
+    assert.equal(h.menus.size, 0);
+    assert.equal(h.storage.get(STORAGE.source), source);
+});
+
+test('type memory only accepts IMDb title IDs confirmed on IMDb and expires after 90 days', () => {
+    const key = 'imdbRs.titleTypes.v1';
+    const storageValues = { [STORAGE.source]: core('5.7.0'), [STORAGE.lastAttempt]: Date.now(),
+        [key]: { tt8: { type: 'tv', at: Date.now() - 90 * 86400000 } } };
+    const h = runLoader({ hostname: 'www.imdb.com', storageValues });
+    const config = h.context.IMDB_RS_CONFIG;
+    assert.equal(config.getTitleType('tt8'), undefined);
+    config.rememberTitleType('Title', 'movie');
+    config.rememberTitleType('tt6', 'unknown');
+    config.rememberTitleType('tt7', 'movie');
+    assert.deepEqual(Object.keys(h.storage.get(key)), ['tt7']);
+    assert.deepEqual(Object.keys(h.storage.get(key).tt7).sort(), ['at', 'type']);
+    const search = runLoader({ hostname: 'notimdb.com', storageValues: Object.fromEntries(h.storage) });
+    search.context.IMDB_RS_CONFIG.rememberTitleType('tt7', 'tv');
+    assert.equal(search.context.IMDB_RS_CONFIG.getTitleType('tt7'), 'movie');
+    assert.equal(search.requests.length, 0);
+});
+
+test('type memory evicts the oldest ID when full', () => {
+    const key = 'imdbRs.titleTypes.v1';
+    const rows = Array.from({ length: 500 }, (_, i) => ['tt' + i, { type: 'movie', at: Date.now() }]);
+    const h = runLoader({ hostname: 'imdb.com', storageValues: { [key]: Object.fromEntries(rows) } });
+    const config = h.context.IMDB_RS_CONFIG;
+    config.rememberTitleType('tt501', 'tv');
+    assert.equal(config.getTitleType('tt0'), undefined);
+    assert.equal(config.getTitleType('tt501'), 'tv');
+    assert.equal(Object.keys(h.storage.get(key)).length, 500);
+});
+
+test('configuring two services is atomic and never reuses a key at a new address', () => {
+    const url = 'https://radarr.example.com';
+    const urlKey = 'imdbRs.library.movie.url', secretKey = 'imdbRs.library.movie.key';
+    const h = runLoader({ storageValues: { [urlKey]: url, [secretKey]: 'first',
+        [STORAGE.source]: core('5.7.0'), [STORAGE.lastAttempt]: Date.now() } });
+    const configure = (...inputs) => {
+        h.context.window.prompt = () => inputs.shift();
+        h.menus.get('Configure library status')();
+    };
+    configure(url, 'changed', null);
+    assert.equal(h.storage.get(secretKey), 'first');
+    configure('https://other.example.com', '');
+    assert.match(h.alerts.at(-1), /Nothing saved/);
+    assert.equal(h.storage.get(urlKey), url);
+    configure(url, '', 'https://sonarr.example.com', 'second');
+    assert.equal(h.storage.get(secretKey), 'first');
+    assert.equal(h.storage.get('imdbRs.library.tv.key'), 'second');
+});
+
+test('the in-page update action uses the same manual cache bypass as the menu', () => {
+    const h = runLoader({ storageValues: { [STORAGE.source]: core('5.6.13'), [STORAGE.lastAttempt]: Date.now(),
+        [STORAGE.etag]: 'before' }, response: { status: 200, responseText: core('5.7.0') } });
+    h.context.IMDB_RS_CONFIG.checkForUpdate();
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.requests[0].headers['If-None-Match'], undefined);
+    assert.match(h.storage.get(STORAGE.source), /5\.7\.0/);
+    assert.match(h.alerts.at(-1), /5\.7\.0/);
 });

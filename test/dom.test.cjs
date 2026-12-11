@@ -53,14 +53,14 @@ test('href hydration and replacement work without timed startup rescans', async 
     const anchor = h.w.document.querySelector('a');
     anchor.href = 'https://imdb.com/title/tt123/';
     await h.settle();
-    assert.equal(h.w.document.querySelectorAll('article button').length, 2);
+    assert.equal(h.w.document.querySelectorAll('article .mdblist-btn').length, 2);
     anchor.href = 'https://themoviedb.org/movie/77-film';
     await h.settle();
-    assert.equal(h.w.document.querySelectorAll('article button').length, 1);
+    assert.equal(h.w.document.querySelectorAll('article .mdblist-btn').length, 1);
     assert.equal(h.w.document.querySelector('button').textContent, 'Radarr');
     anchor.href = 'https://example.org/not-a-title';
     await h.settle();
-    assert.equal(h.w.document.querySelectorAll('article button').length, 0);
+    assert.equal(h.w.document.querySelectorAll('article .mdblist-btn').length, 0);
     assert.deepEqual(h.timers, []);
 });
 
@@ -68,14 +68,14 @@ for (const url of ['https://www.google.com/search?q=show', 'https://duckduckgo.c
     test(`late result insertion and text hydration work on ${new URL(url).hostname}`, async t => {
         const h = setup(t, '<article><a href="/movie/77">Unrelated local link</a></article>', url);
         await h.settle();
-        assert.equal(h.w.document.querySelectorAll('button').length, 0);
+        assert.equal(h.w.document.querySelectorAll('.mdblist-btn').length, 0);
         h.w.document.body.insertAdjacentHTML('beforeend', '<article id="result"><a href="https://imdb.com/title/tt123/"><h3>Show</h3></a></article>');
         await h.settle();
         const result = h.w.document.getElementById('result');
-        assert.equal(result.querySelectorAll('button').length, 2);
+        assert.equal(result.querySelectorAll('.mdblist-btn').length, 2);
         result.querySelector('h3').firstChild.data = 'Show (TV Series)';
         await h.settle();
-        assert.equal(result.querySelectorAll('button').length, 1);
+        assert.equal(result.querySelectorAll('.mdblist-btn').length, 1);
         assert.equal(result.querySelector('button').textContent, 'Sonarr');
         assert.deepEqual(h.timers, []);
     });
@@ -85,8 +85,8 @@ for (const [url, label] of [
     ['https://www.imdb.com/title/tt123/', 'Add to Sonarr'],
     ['https://www.themoviedb.org/movie/77-film', 'Add to Radarr'],
     ['https://www.themoviedb.org/pt-BR/tv/88-show', 'Add to Sonarr'],
-    ['https://thetvdb.com/series/a-show', 'Add to Sonarr'],
-    ['https://thetvdb.com/movies/a-film', 'Add to Radarr']
+    ['https://thetvdb.com/series/a-show', 'Search Sonarr'],
+    ['https://thetvdb.com/movies/a-film', 'Search Radarr']
 ]) {
     test(`provider title uses only its isolated page control: ${url}`, async t => {
         const h = setup(t, '<h1>A Show</h1><script type="application/ld+json">{"@type":"TVSeries"}</script>'
@@ -119,7 +119,7 @@ for (const [url, titlePath, descendantPath] of [
         h.w.document.querySelector('script').type = 'application/ld+json';
         await h.settle();
         assert.equal(providerButton(h.w.document).textContent,
-            titlePath.includes('/movie') ? 'Add to Radarr' : 'Add to Sonarr');
+            (url.includes('thetvdb') ? 'Search ' : 'Add to ') + (titlePath.includes('/movie') ? 'Radarr' : 'Sonarr'));
         h.w.history.replaceState({}, '', descendantPath);
         await h.settle();
         assert.equal(providerButton(h.w.document), undefined);
@@ -205,10 +205,10 @@ test('irrelevant mutations and script-owned button text cause no document rescan
 test('new explicit peers reclassify existing ambiguous results', async t => {
     const h = setup(t, '<article><a href="https://imdb.com/title/tt123"><h3>Film</h3></a></article>', 'https://www.google.com/search?q=film');
     await h.settle();
-    assert.equal(h.w.document.querySelectorAll('article button').length, 2);
+    assert.equal(h.w.document.querySelectorAll('article .mdblist-btn').length, 2);
     h.w.document.body.insertAdjacentHTML('beforeend', '<article><a href="https://themoviedb.org/movie/77"><h3>Film</h3></a></article>');
     await h.settle();
-    assert.equal(h.w.document.querySelector('article').querySelectorAll('button').length, 1);
+    assert.equal(h.w.document.querySelector('article').querySelectorAll('.mdblist-btn').length, 1);
     assert.equal(h.w.document.querySelector('article button').textContent, 'Radarr');
 });
 
@@ -235,7 +235,7 @@ test('Google TVDB movie result opens Radarr by title and ignores cast links', as
     const button = h.w.document.querySelector('#movie button');
     assert.ok(button, 'The main TVDB movie result must get the control');
     assert.equal(button.textContent, 'Radarr');
-    assert.equal(h.w.document.querySelectorAll('button').length, 1);
+    assert.equal(h.w.document.querySelectorAll('.mdblist-btn').length, 1);
     let opened;
     h.w.open = (...args) => { opened = args; };
     button.click();
@@ -244,7 +244,7 @@ test('Google TVDB movie result opens Radarr by title and ignores cast links', as
     h.w.dispatchEvent(new h.w.Event('focus'));
     await h.settle();
     assert.equal(h.w.document.querySelector('#movie button'), button);
-    assert.equal(h.w.document.querySelectorAll('button').length, 1);
+    assert.equal(h.w.document.querySelectorAll('.mdblist-btn').length, 1);
 });
 
 test('numeric TVDB movie IDs do not claim an exact Radarr library match', async t => {
@@ -256,7 +256,7 @@ test('numeric TVDB movie IDs do not claim an exact Radarr library match', async 
     });
     await h.settle();
     const button = providerButton(h.w.document);
-    assert.equal(button.textContent, 'Add to Radarr');
+    assert.equal(button.textContent, 'Search Radarr');
     assert.match(button.title, /Library status needs an exact ID/);
     let opened;
     h.w.open = url => { opened = new URL(url); };
@@ -383,14 +383,14 @@ test('staged results are decorated and control text cannot become TV evidence', 
     await h.settle();
     h.w.document.querySelector('a').innerHTML = '<h3><span>Film</span> title</h3>';
     await h.settle();
-    assert.equal(h.w.document.querySelectorAll('article button').length, 2);
+    assert.equal(h.w.document.querySelectorAll('article .mdblist-btn').length, 2);
     h.w.document.querySelector('button').textContent = 'TV Series';
     h.w.dispatchEvent(new h.w.Event('focus'));
     await h.settle();
-    assert.equal(h.w.document.querySelectorAll('article button').length, 2);
+    assert.equal(h.w.document.querySelectorAll('article .mdblist-btn').length, 2);
     h.w.document.querySelector('a').append(' TV Series');
     await h.settle();
-    assert.equal(h.w.document.querySelectorAll('article button').length, 1);
+    assert.equal(h.w.document.querySelectorAll('article .mdblist-btn').length, 1);
     assert.equal(h.w.document.querySelector('button').textContent, 'Sonarr');
 });
 
@@ -406,11 +406,210 @@ test('library IDs are indexed once and missing IDs and slugs never produce false
     });
     await h.settle();
     assert.equal(idReads, 1000);
-    assert.equal(h.w.document.querySelectorAll('button').length, 21);
-    assert.equal([...h.w.document.querySelectorAll('button')].filter(b => b.textContent === '✓ In Radarr').length, 20);
+    assert.equal(h.w.document.querySelectorAll('.mdblist-btn').length, 21);
+    assert.equal([...h.w.document.querySelectorAll('.mdblist-btn')].filter(b => b.textContent === '✓ In Radarr').length, 20);
     assert.match(h.w.document.querySelector('article:last-child button').title, /needs an exact ID/);
     h.w.dispatchEvent(new h.w.Event('focus'));
     await h.settle();
-    assert.equal(calls, 2);
+    assert.equal(calls, 1, 'slug-only references cannot use a full library snapshot');
     assert.equal(idReads, 1000);
+});
+
+const google = 'https://www.google.com/search?q=movies';
+const result = (title, id = 'tt77') => `<article><a href="https://imdb.com/title/${id}/"><h3>${title}</h3></a></article>`;
+const actions = node => [...node.querySelectorAll('.mdblist-btn')].map(b => b.textContent);
+
+test('exact IMDb match beats a movie peer and a preferred service without replacing a focused action', async t => {
+    const h = setup(t, result('Nocturne') + '<aside><a href="https://themoviedb.org/movie/11"><h3>Nocturne</h3></a></aside>', google, {
+        ambiguousImdbBehavior: 'radarr',
+        readLibrary: async type => ({ state: 'ready', rows: type === 'movie' ? [] : [{ imdbId: 'tt77', titleSlug: 'nocturne' }] })
+    });
+    const article = h.w.document.querySelector('article');
+    const wrapper = article.querySelector('.mdblist-link-wrap');
+    article.querySelector('button').focus();
+    await h.settle();
+    assert.deepEqual(actions(article), ['✓ In Sonarr']);
+    assert.equal(wrapper, article.querySelector('.mdblist-link-wrap'));
+    assert.equal(h.w.document.activeElement, article.querySelector('button'));
+    let url;
+    h.w.open = value => { url = value; };
+    article.querySelector('button').click();
+    assert.equal(url, 'https://sonarr.example.com/series/nocturne');
+});
+
+test('independent IMDb evidence wins over peers, neighboring titles and prose', async t => {
+    const examples = [
+        ['A (Movie 2026)', ['Radarr']], ['B (TV Movie)', ['Radarr']], ['C (TV Mini Series)', ['Sonarr']],
+        ['D (2020–2024)', ['Sonarr']], ['E (Série de TV)', ['Sonarr']], ['F (Película 2023)', ['Radarr']],
+        ['怪物 (2023) - IMDb', ['Radarr', 'Sonarr']], ['Film', ['Radarr', 'Sonarr']]
+    ];
+    const h = setup(t, examples.map(([name], i) => result(name, 'tt' + (i + 1))).join('')
+        + '<section><a href="https://themoviedb.org/tv/55"><h3>忍者 (2023)</h3></a></section>'
+        + '<section><a href="https://themoviedb.org/movie/11"><h3>C (TV Mini Series)</h3></a></section>', google);
+    await h.settle();
+    const articles = h.w.document.querySelectorAll('article');
+    examples.forEach(([name, expected], i) => assert.deepEqual(actions(articles[i]), expected, name));
+    const other = setup(t, '<article><a href="https://imdb.com/title/tt21">First</a> season 2 of another show. '
+        + '<a href="https://imdb.com/title/tt22">Second (TV Series)</a></article>', 'https://catalog.example.org');
+    await other.settle();
+    assert.deepEqual(actions(other.w.document), ['Radarr', 'Sonarr', 'Sonarr']);
+});
+
+test('only the edited IMDb result is reprocessed and its existing service button retains focus', async t => {
+    const h = setup(t, Array.from({ length: 40 }, (_, i) => result('Title ' + i, 'tt' + i)).join(''), google);
+    await h.settle();
+    const doc = h.w.document;
+    const a = doc.querySelector('a');
+    const retained = doc.querySelector('.mdblist-btn');
+    retained.focus();
+    const query = doc.querySelectorAll.bind(doc);
+    let scans = 0, writes = 0;
+    doc.querySelectorAll = selector => { if (selector.includes('imdb.com/title/')) scans++; return query(selector); };
+    const set = h.w.Element.prototype.setAttribute;
+    h.w.Element.prototype.setAttribute = function (name, value) {
+        if (name === 'aria-label') writes++;
+        return set.call(this, name, value);
+    };
+    a.querySelector('h3').firstChild.data = 'Title (Movie)';
+    await h.settle();
+    assert.equal(scans, 0);
+    assert.equal(writes, 0);
+    assert.equal(doc.activeElement, retained);
+    assert.deepEqual(actions(a.parentElement), ['Radarr']);
+});
+
+test('role headings, delayed accessible labels and removed peers update without refocusing', async t => {
+    const h = setup(t, '<article><a href="https://imdb.com/title/tt123"><span role="heading">Same</span></a></article>'
+        + '<aside><div><a href="https://themoviedb.org/tv/55"><h3>Same</h3></a></div></aside>', google);
+    await h.settle();
+    const article = h.w.document.querySelector('article');
+    assert.deepEqual(actions(article), ['Sonarr']);
+    h.w.document.querySelector('aside div').remove();
+    await h.settle();
+    assert.deepEqual(actions(article), ['Radarr', 'Sonarr']);
+    article.querySelector('a').setAttribute('aria-label', 'Same (TV Series)');
+    await h.settle();
+    assert.deepEqual(actions(article), ['Sonarr']);
+});
+
+test('an IMDb episode opens the parent series or skips a missing identity', async t => {
+    const h = setup(t, '<script type="application/ld+json">{"@type":"TVEpisode","partOfSeries":{"url":"/title/tt32/"}}</script>',
+        'https://imdb.com/title/tt33/');
+    await h.settle();
+    let opened;
+    h.w.open = url => { opened = url; };
+    providerButton(h.w.document).click();
+    assert.equal(opened, 'https://sonarr.example.com/add/new?term=imdb%3Att32');
+    h.w.document.querySelector('script').textContent = '{"@type":"TVEpisode"}';
+    await h.settle();
+    assert.equal(providerButton(h.w.document), undefined);
+});
+
+test('IMDb metadata is reused by ID without leaking inferred types or requiring a second library', async t => {
+    const memory = new Map(), reads = [];
+    const cfg = { getTitleType: id => memory.get(id), rememberTitleType: (id, type) => memory.set(id, type) };
+    const p = setup(t, '<script type="application/ld+json">{"@type":"TVSeries"}</script>', 'https://imdb.com/title/tt77/', cfg);
+    await p.settle();
+    const h = setup(t, result('Same (Movie)'), google, { ...cfg, readLibrary: async type => {
+        reads.push(type);
+        return { state: 'ready', rows: [] };
+    } });
+    await h.settle();
+    assert.deepEqual(actions(h.w.document), ['Sonarr']);
+    assert.deepEqual(reads, ['tv']);
+    assert.deepEqual([...memory], [['tt77', 'tv']]);
+});
+
+test('options show the decision and actions, support switching and restore focus after close', async t => {
+    const reads = [];
+    const h = setup(t, result('Nocturne (TV Series)'), google, {
+        readLibrary: async type => {
+            reads.push(type);
+            return { state: 'ready', rows: type === 'tv' ? [{ imdbId: 'tt77', monitored: true, titleSlug: 'show' }] : [] };
+        }
+    });
+    await h.settle();
+    const d = h.w.document;
+    // jsdom lacks the native dialog methods. Exercise the same lifecycle as Safari.
+    const proto = h.w.HTMLDialogElement.prototype;
+    proto.showModal ??= function () { this.open = true; };
+    proto.close ??= function () { this.open = false; this.dispatchEvent(new h.w.Event('close')); };
+    const more = d.querySelector('.imdb-rs-more');
+    assert.deepEqual(reads, ['tv']);
+    more.click();
+    await h.settle();
+    assert.deepEqual(reads, ['tv', 'movie']);
+    const dialog = d.getElementById('imdb-rs-details').shadowRoot.querySelector('dialog');
+    assert.ok(dialog.open);
+    assert.match(dialog.textContent, /Exact IMDb ID/);
+    assert.match(dialog.textContent, /Nocturne/);
+    assert.match(dialog.textContent, /Not in library/);
+    assert.doesNotMatch(dialog.textContent, /Checking library/);
+    assert.match(dialog.textContent, /Monitored · No files yet/);
+    let opened;
+    h.w.open = url => { opened = url; };
+    const closed = new Promise(resolve => dialog.addEventListener('close', resolve, { once: true }));
+    dialog.querySelector('[data-service="movie"]').click();
+    assert.equal(opened, 'https://radarr.example.com/add/new?term=imdb%3Att77');
+    assert.equal(dialog.open, false);
+    await closed;
+    assert.equal(d.activeElement, more);
+    assert.equal(d.getElementById('imdb-rs-details'), null);
+});
+
+test('an excluded domain is intentionally inactive for older loaders', t => {
+    const h = setup(t, result('Movie'), 'https://private.example.org/', { excludedDomains: ['example.org'] });
+    assertInstanceVersion(h.w);
+    assert.equal(h.w[Symbol.for('shared.imdb.radarr.sonarr.instance')].disabled, true);
+    assert.equal(h.w.document.querySelector('button, style'), null);
+});
+
+test('single-result synopses are not labels, standalone types and schema metadata count', async t => {
+    const h = setup(t, [
+        '<article><a href="https://imdb.com/title/tt1"><h3>A</h3></a><p>Based on a TV series from 2020.</p></article>',
+        '<article><a href="https://imdb.com/title/tt2"><h3>B</h3></a><span>2024 · Movie</span></article>',
+        '<article itemtype="https://schema.org/TVSeries"><a href="https://imdb.com/title/tt3"><h3>C</h3></a></article>'
+    ].join(''), google);
+    await h.settle();
+    const [a,b,c] = h.w.document.querySelectorAll('article');
+    assert.deepEqual(actions(a), ['Radarr', 'Sonarr']);
+    assert.deepEqual(actions(b), ['Radarr']);
+    assert.deepEqual(actions(c), ['Sonarr']);
+    c.setAttribute('itemtype', 'https://schema.org/Movie');
+    await h.settle();
+    assert.deepEqual(actions(c), ['Radarr']);
+});
+
+test('a search tab picks up a newly confirmed type when focus returns', async t => {
+    let type, stored;
+    const h = setup(t, result('Same title'), google, {
+        getTitleType: () => type, resetTitleCache() { type = stored; }
+    });
+    await h.settle();
+    assert.deepEqual(actions(h.w.document), ['Radarr', 'Sonarr']);
+    stored = 'movie';
+    h.w.dispatchEvent(new h.w.Event('focus'));
+    await h.settle();
+    assert.deepEqual(actions(h.w.document), ['Radarr']);
+});
+
+test('an unrelated site gets no style or history patch before a media link appears', async t => {
+    const h = setup(t, '<p>Example</p>', 'https://catalog.example.org/');
+    await h.settle();
+    assert.equal(h.w.document.getElementById('mdblist-userscript-styles'), null);
+    assert.equal(Object.hasOwn(h.w.history, 'pushState'), false);
+    h.w.document.body.insertAdjacentHTML('beforeend', result('Movie (Film)'));
+    await h.settle();
+    assert.ok(h.w.document.getElementById('mdblist-userscript-styles'));
+    assert.deepEqual(actions(h.w.document), ['Radarr']);
+});
+
+test('year and full provider suffix distinguish same-name movies and shows', async t => {
+    const h = setup(t, result('The Bridge (2021) - IMDb', 'tt21') + result('The Bridge (2011) - IMDb', 'tt11')
+        + '<aside><a href="https://www.themoviedb.org/movie/21"><h3>The Bridge (2021) — The Movie Database (TMDB)</h3></a></aside>'
+        + '<section><a href="https://thetvdb.com/series/the-bridge"><h3>The Bridge (2011) | TheTVDB.com</h3></a></section>', google);
+    await h.settle();
+    const [film, series] = h.w.document.querySelectorAll('article');
+    assert.deepEqual(actions(film), ['Radarr']);
+    assert.deepEqual(actions(series), ['Sonarr']);
 });
