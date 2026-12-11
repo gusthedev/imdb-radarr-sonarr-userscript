@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Shared Core)
 // @namespace    shared.imdb.radarr.sonarr
-// @version      5.6.13
+// @version      5.7.0
 // @description  Adds Radarr and Sonarr controls for canonical IMDb, TMDB, and TVDB titles using loader-provided endpoints.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -18,7 +18,7 @@
 (function () {
     'use strict';
 
-    const CORE_VERSION = '5.6.13';
+    const CORE_VERSION = '5.7.0';
     const INSTANCE_KEY = Symbol.for('shared.imdb.radarr.sonarr.instance');
     if (globalThis[INSTANCE_KEY]) return;
 
@@ -75,17 +75,29 @@
     }
 
     const pageHostname = normalizeHostname(location.hostname);
-    if (config.excludedDomains.some(domain => isDomainOrSubdomain(pageHostname, domain))) return;
+    if (config.excludedDomains.some(domain => isDomainOrSubdomain(pageHostname, domain))) {
+        // A deliberate skip must not trigger rollback in an older loader.
+        globalThis[INSTANCE_KEY] = Object.freeze({ version: CORE_VERSION, disabled: true });
+        return;
+    }
 
     const providerPage = isMediaProviderDomain(pageHostname);
     // Inline controls only run off-provider, where title links include a provider host.
     const LINK_SELECTOR = 'a[href*="imdb.com/title/"], a[href*="themoviedb.org/"], a[href*="thetvdb.com/"]';
+    const PEERS = 'a[href*="themoviedb.org/"], a[href*="thetvdb.com/"]';
     const CONTROL_SELECTOR = '.mdblist-link-wrap[data-imdb-rs-control="true"]';
     const PAGE_CONTROL_ID = 'imdb-rs-page-control';
+    const HEADING = 'h1, h2, h3, h4, [role="heading"]';
+    const isGoogle = /(^|\.)google\.[a-z.]+$/.test(pageHostname);
+    const isDuckDuckGo = isDomainOrSubdomain(pageHostname, 'duckduckgo.com');
+    const usePeers = isGoogle || isDuckDuckGo;
     const TV_PATTERNS = [
         /\btv\s+(?:mini[- ]?series|series|show)\b/i,
         /\bmini[- ]?series\b/i,
         /\blimited\s+series\b/i,
+        /\b(?:miniss[eé]rie|miniserie|s[eé]rie(?:\s+de)?\s+(?:tv|televis[aã]o|televisi[oó]n))\b/i,
+        /\b(?:temporada|epis[oó]dio)\s*\d{1,3}\b/i,
+        /\b(?:19|20)\d{2}\s*[–—-]\s*(?:(?:19|20)\d{2}|\)|present\b)/i,
         /\bseason\s*\d{1,2}\b/i,
         /\bepisode\s*\d{1,3}\b/i,
         /\bep\.?\s*\d{1,3}\b/i,
@@ -108,64 +120,75 @@
         return isElementNode(value) && String(value.tagName || '').toUpperCase() === 'A';
     }
 
+    // Both placements use the same controls. Keep selectors scoped for inline results.
+    const controlCSS = `
+        .mdblist-link-wrap, .imdb-rs-actions {
+            display: inline-flex !important; align-items: center !important;
+            gap: 5px !important; vertical-align: middle !important; flex-wrap: wrap !important;
+            max-width: 100% !important; direction: ltr !important; transform: none !important;
+            color-scheme: light dark;
+        }
+        .mdblist-link-wrap { position: relative !important; margin: 4px 0 4px 5px !important; }
+        .mdblist-btn, .imdb-rs-more {
+            all: initial !important;
+            --ink: #424b58; --surface: #f3f5f7; --edge: #cbd1d9;
+            box-sizing: border-box !important; display: inline-flex !important;
+            align-items: center !important; justify-content: center !important; gap: 6px !important;
+            min-height: 30px !important; padding: 4px 10px !important;
+            border: 1px solid var(--edge) !important; border-radius: 999px !important;
+            background: var(--surface) !important; color: var(--ink) !important;
+            font: 600 12px/1.25 system-ui, -apple-system, sans-serif !important;
+            white-space: nowrap !important; cursor: pointer !important; touch-action: manipulation !important;
+        }
+        .mdblist-btn[data-service="movie"] { --ink: #714800; --surface: #fff5d9; --edge: #eaca7a; }
+        .mdblist-btn[data-service="tv"] { --ink: #005773; --surface: #e2f6ff; --edge: #99d3e7; }
+        .mdblist-btn[data-present] { --ink: #11603e; --surface: #e5f8ee; --edge: #93d6b4; }
+        .imdb-rs-more { min-width: 30px !important; padding: 4px !important; }
+        .mdblist-btn svg, .imdb-rs-more svg {
+            display: block !important; width: 15px !important; height: 15px !important;
+            pointer-events: none !important; fill: none !important; stroke: currentColor !important;
+        }
+        .mdblist-btn:hover, .imdb-rs-more:hover {
+            border-color: currentColor !important;
+            opacity: 1 !important; visibility: visible !important;
+            filter: none !important; -webkit-filter: none !important;
+        }
+        .mdblist-btn:focus-visible, .imdb-rs-more:focus-visible {
+            outline: 2px solid #3986ea !important; outline-offset: 2px !important;
+        }
+        @media (pointer: coarse) {
+            .mdblist-btn, .imdb-rs-more { min-height: 44px !important; min-width: 44px !important; font-size: 14px !important; }
+        }
+        @media (prefers-color-scheme: dark) {
+            .imdb-rs-more { --ink: #dce2ee; --surface: #252930; --edge: #515965; }
+            .mdblist-btn[data-service="movie"] { --ink: #ffda80; --surface: #382d19; --edge: #796137; }
+            .mdblist-btn[data-service="tv"] { --ink: #8ee0ff; --surface: #102e3e; --edge: #366980; }
+            .mdblist-btn[data-present] { --ink: #95e9bf; --surface: #133527; --edge: #387258; }
+        }
+    `;
     function addStyles() {
         if (document.getElementById('mdblist-userscript-styles')) return;
         const style = document.createElement('style');
         style.id = 'mdblist-userscript-styles';
-        style.textContent = `
-            .mdblist-link-wrap {
-                display: inline-flex !important;
-                position: relative !important;
-                align-items: center !important;
-                gap: 3px !important;
-                margin-inline-start: 5px !important;
-                vertical-align: middle !important;
-                direction: ltr !important;
-                transform: none !important;
-            }
-            .mdblist-btn {
-                box-sizing: border-box !important;
-                display: inline-flex !important;
-                align-items: center !important;
-                justify-content: center !important;
-                min-width: 30px !important;
-                min-height: 22px !important;
-                margin: 0 !important;
-                padding: 2px 6px !important;
-                border: 1px solid #888 !important;
-                border-radius: 5px !important;
-                background: Canvas !important;
-                color: CanvasText !important;
-                font: 600 11px/1.2 system-ui, -apple-system, BlinkMacSystemFont, sans-serif !important;
-                letter-spacing: 0 !important;
-                text-decoration: none !important;
-                white-space: nowrap !important;
-                cursor: pointer !important;
-                opacity: 0.82 !important;
-                direction: ltr !important;
-                transform: none !important;
-                appearance: none !important;
-            }
-            .mdblist-btn:hover {
-                opacity: 1 !important;
-                visibility: visible !important;
-                filter: none !important;
-                -webkit-filter: none !important;
-            }
-            .mdblist-btn:focus-visible {
-                opacity: 1 !important;
-                outline: 2px solid #4c9ffe !important;
-                outline-offset: 2px !important;
-            }
-            @media (prefers-color-scheme: dark) {
-                .mdblist-btn {
-                    background: #242424 !important;
-                    color: #f5f5f5 !important;
-                    border-color: #777 !important;
-                }
-            }
-        `;
+        style.textContent = controlCSS;
         (document.head || document.documentElement).appendChild(style);
+    }
+
+    function icon(type) {
+        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('viewBox', '0 0 24 24');
+        svg.setAttribute('aria-hidden', 'true');
+        const path = document.createElementNS(svg.namespaceURI, 'path');
+        path.setAttribute('stroke-width', type === 'more' ? '3.5' : '1.9');
+        path.setAttribute('stroke-linecap', 'round');
+        path.setAttribute('stroke-linejoin', 'round');
+        path.setAttribute('d', {
+            movie: 'M2 10h20v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z M2 10 1 6l19-4 1 4z M6 5l4 3m3-4 4 3',
+            tv: 'M4 6h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z M8 2l4 4 4-4 M8 22h8',
+            more: 'M5 12h.01M12 12h.01M19 12h.01'
+        }[type]);
+        svg.appendChild(path);
+        return svg;
     }
 
     function textWithoutControls(element) {
@@ -181,22 +204,13 @@
         return text.trim();
     }
 
-    function titleFromTVDBLink(link, url, container = null) {
-        const heading = link.querySelector?.('h1, h2, h3, h4, [role="heading"]')
-            || container?.querySelector?.('h3');
-        const headingText = textWithoutControls(heading);
-        if (headingText) return headingText;
-
-        const visibleLines = textWithoutControls(link)
-            .split(/\n+/)
-            .map(line => line.trim())
-            .filter(Boolean);
-        const firstLine = visibleLines[0] || '';
-        if (firstLine && !/^https?:\/\//i.test(firstLine) && !/^thetvdb\.com$/i.test(firstLine)) {
+    function titleFromTVDBLink(link, slug) {
+        const heading = textWithoutControls(link.querySelector?.(HEADING));
+        const firstLine = (heading || textWithoutControls(link)).split(/\n/)[0]
+            .replace(/\s*[-–—|]\s*thetvdb(?:\.com)?\s*$/i, '').trim();
+        if (firstLine && !/^(?:https?:\/\/|(?:the)?tvdb(?:\.com)?(?:$|\s*(?:[›>]|movie id\b)))/i.test(firstLine)) {
             return firstLine;
         }
-
-        const slug = url.pathname.match(/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(?:series|movies)\/([^/?#]+)\/?$/i)?.[1] || '';
         return /^\d+$/.test(slug) ? '' : decodeURIComponent(slug).replace(/[-_]+/g, ' ').trim();
     }
 
@@ -218,7 +232,7 @@
         ].find(value => /^\d+$/.test(String(value || ''))) || '';
     }
 
-    function extractMediaReference(link, container = null) {
+    function extractMediaReference(link) {
         try {
             const url = new URL(link.href, location.href);
             const hostname = url.hostname.toLowerCase();
@@ -236,26 +250,18 @@
             }
 
             if (/(^|\.)thetvdb\.com$/i.test(hostname)) {
-                const moviePath = url.pathname.match(/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?movies\/([^/?#]+)\/?$/i);
-                if (moviePath) {
-                    // Radarr accepts IMDb/TMDB IDs, not TVDB movie IDs. Use the
-                    // title, retaining the TVDB identity only for deduplication.
-                    const title = titleFromTVDBLink(link, url, container)
-                        .replace(/\s*[-–—|]\s*thetvdb(?:\.com)?\s*$/i, '').trim();
-                    return title ? { source: 'tvdb', id: moviePath[1], type: 'movie', term: title } : null;
-                }
-                const seriesPath = url.pathname.match(/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?series\/([^/?#]+)\/?$/i);
+                const path = url.pathname.match(/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(movies|series)\/([^/?#]+)\/?$/i);
                 const legacyPath = /^(?:\/|\/index\.php)$/i.test(url.pathname)
                     && searchParamCaseInsensitive(url, 'tab').toLowerCase() === 'series';
-                if (!seriesPath && !legacyPath) return null;
-
-                const slug = seriesPath?.[1] || '';
-                const id = numericTVDBId(url, link, slug);
-                if (id) return { source: 'tvdb', id: String(id), type: 'tv', term: `tvdb:${id}` };
+                if (!path && !legacyPath) return null;
+                const slug = path?.[2] || '';
+                const type = path?.[1].toLowerCase() === 'movies' ? 'movie' : 'tv';
+                // Radarr needs a title even on numeric TVDB movie paths.
+                const id = type === 'tv' && numericTVDBId(url, link, slug);
+                if (id) return { source: 'tvdb', id: String(id), type, term: `tvdb:${id}` };
                 if (legacyPath) return null;
-
-                const title = titleFromTVDBLink(link, url, container);
-                return title ? { source: 'tvdb', id: slug, type: 'tv', term: title } : null;
+                const title = titleFromTVDBLink(link, slug);
+                return title ? { source: 'tvdb', id: slug, type, term: title } : null;
             }
 
             return null;
@@ -275,33 +281,37 @@
             .map(value => String(value || '').toLowerCase()));
         if (['tvseries', 'tvminiseries', 'tvseason', 'tvepisode']
             .some(type => normalized.has(type))) return 'tv';
-        if (['movie', 'film'].some(type => normalized.has(type))) return 'movie';
+        if (['movie', 'film', 'tvmovie'].some(type => normalized.has(type))) return 'movie';
         return null;
     }
 
-    function structuredDataTypes(root = document, href = location.href) {
-        const current = extractMediaReference({ href });
+    function structuredDataTypes(root = document, href = location.href, current = extractMediaReference({ href })) {
         if (current?.source !== 'imdb') return [];
         const direct = [], matched = [];
+        function imdbId(value) {
+            const identity = typeof value === 'string' ? value : value?.url || value?.['@id'];
+            if (typeof identity !== 'string') return null;
+            try {
+                const ref = extractMediaReference({ href: new URL(identity, href).href });
+                return ref?.source === 'imdb' ? ref.id : null;
+            } catch { return null; }
+        }
         const inspect = (value, topLevel = false) => {
             if (!value || typeof value !== 'object') return;
             if (Array.isArray(value)) { value.forEach(item => inspect(item, topLevel)); return; }
-            const type = mediaTypeFromStructuredTypes(value['@type'] || []);
-            if (type) {
-                const identity = value.url || value['@id'];
-                const ref = typeof identity === 'string'
-                    ? extractMediaReference({ href: new URL(identity, href).href }) : null;
-                if (ref?.source === current.source && ref.id === current.id) matched.push(value['@type']);
-                else if (topLevel && !identity) direct.push(value['@type']);
+            const types = [value['@type']].flat().filter(Boolean);
+            if (mediaTypeFromStructuredTypes(types)) {
+                const record = { types, series: imdbId(value.partOfSeries) || imdbId(value.partOfSeason?.partOfSeries) };
+                if (imdbId(value) === current.id) matched.push(record);
+                else if (topLevel && !value.url && !value['@id']) direct.push(record);
             }
-            // Graph nodes are peers; arbitrary nested recommendations are not.
-            if (value['@graph']) inspect(value['@graph'], true);
+            if (value['@graph']) inspect(value['@graph'], false);
             if (value.mainEntity) inspect(value.mainEntity, true);
         };
         for (const script of root.querySelectorAll?.('script[type="application/ld+json"]') || []) {
             try { inspect(JSON.parse(script.textContent || ''), true); } catch { /* Incomplete hydration. */ }
         }
-        return (matched.length ? matched : direct).flat(Infinity);
+        return matched.length ? matched : direct;
     }
 
     let providerCache = null;
@@ -309,23 +319,45 @@
     function invalidateProvider() { providerDirty = true; }
 
     function extractPageReference(href, title = '', structuredTypes = []) {
-        const pageLink = {
-            href,
-            dataset: {},
-            innerText: title,
-            textContent: title,
-            querySelector: () => null
-        };
-        const reference = extractMediaReference(pageLink);
-        if (!reference) return null;
-        if (reference.source !== 'imdb') return reference;
+        const reference = extractMediaReference({ href, textContent: title });
+        if (!reference || reference.source !== 'imdb') return reference;
         return { ...reference, type: mediaTypeFromStructuredTypes(structuredTypes) };
+    }
+
+    // Only cache provider metadata. Guesses, title strings and library membership stay transient.
+    const knownTypes = new Map();
+    function knownType(id) {
+        if (!knownTypes.has(id)) {
+            let type;
+            try { type = loaderConfig.getTitleType?.(id); } catch { /* Storage unavailable. */ }
+            knownTypes.set(id, type === 'movie' || type === 'tv' ? type : null);
+        }
+        return knownTypes.get(id);
     }
 
     function currentPageReference() {
         if (!providerDirty && providerCache?.href === location.href) return providerCache.reference;
         const title = textWithoutControls(document.querySelector?.('h1')) || document.title || '';
-        const reference = extractPageReference(location.href, title, structuredDataTypes(document));
+        let reference = extractPageReference(location.href, title);
+        if (reference?.source === 'imdb') {
+            const records = structuredDataTypes(document, location.href, reference);
+            const types = new Set(records.map(record => mediaTypeFromStructuredTypes(record.types)));
+            const child = records.find(record => record.types.some(t => /^tv(?:episode|season)$/i.test(t)));
+            if (child) {
+                // An episode's IMDb ID cannot identify the whole series in Sonarr.
+                reference = child.series && child.series !== reference.id
+                    ? { source: 'imdb', id: child.series, term: `imdb:${child.series}`, type: 'tv', parent: true }
+                    : null;
+            } else if (types.size === 1) {
+                reference.type = [...types][0];
+            } else if (!types.size) {
+                reference.hint = titleType(document.title);
+            }
+            if (reference?.type && reference.type !== knownType(reference.id)) {
+                knownTypes.set(reference.id, reference.type);
+                try { loaderConfig.rememberTitleType?.(reference.id, reference.type); } catch { /* Optional. */ }
+            }
+        }
         providerCache = { href: location.href, reference };
         providerDirty = false;
         return reference;
@@ -336,30 +368,44 @@
     }
 
     function findResultContainer(link) {
-        const hostname = location.hostname;
-        if (hostname.includes('google.')) {
+        if (isGoogle) {
             let node = link.parentElement;
             for (let depth = 0; node && depth < 10; depth++, node = node.parentElement) {
-                if (node.querySelector('h3')) return node;
+                if (node.querySelector('h3, [role="heading"]')) return node;
             }
             return null;
         }
-        if (hostname.includes('duckduckgo.com')) return link.closest('[data-testid="result"], article, .result');
-        if (hostname.includes('reddit.com')) {
+        if (isDuckDuckGo) return link.closest('[data-testid="result"], article, .result');
+        if (isDomainOrSubdomain(pageHostname, 'reddit.com')) {
             return link.closest('shreddit-post, article, div[data-testid="post-container"], div[data-click-id="text"]');
         }
         return link.closest('article, li, [role="article"], [role="listitem"]') || link.parentElement;
     }
 
-    function hasTVEvidenceForLink(link, container) {
-        const linkContext = [
-            textWithoutControls(link),
-            link.title,
-            link.getAttribute('aria-label'),
-            textWithoutControls(link.parentElement)
-        ].filter(Boolean).join(' ');
-        if (hasTVEvidence(linkContext)) return true;
-        return hasTVEvidence(textWithoutControls(container));
+    function titleType(text) {
+        if (/\b(?:tv\s+movie|feature film|motion picture)\b|[([]\s*(?:\d{4}\s+)?(?:movie|film|filme|pel[ií]cula)\b/iu.test(text)) return 'movie';
+        return hasTVEvidence(text) ? 'tv' : null;
+    }
+
+    function typeForLink(link, container) {
+        const heading = link.querySelector(HEADING);
+        const local = titleType(textWithoutControls(heading))
+            || titleType(link.getAttribute('aria-label') || '') || titleType(link.title)
+            || titleType(textWithoutControls(link));
+        if (local) return local;
+        // Only consider labels attached to this title, never a plot synopsis or another title.
+        if (container.querySelectorAll(LINK_SELECTOR).length !== 1) return null;
+        const schema = link.getAttribute('itemtype') || container.getAttribute('itemtype') || '';
+        const kind = schema.match(/^https?:\/\/schema\.org\/(Movie|TVSeries|TVMiniSeries)\/?$/i)?.[1];
+        if (kind) return mediaTypeFromStructuredTypes(kind);
+        for (const node of container.childNodes) {
+            if (node === link || node.contains(link) || node.matches?.(CONTROL_SELECTOR)) continue;
+            const label = node.textContent?.trim();
+            if (!label || label.length > 48) continue;
+            const match = label.match(/^[·|(\s]*(?:\d{4}\s*[·|–-]?\s*)?(movie|film|filme|pel[ií]cula|tv movie|tv (?:mini[- ]?series|series|show)|limited series|mini[- ]?series|s[eé]rie de tv)\s*(?:[·|–-]?\s*\d{4})?[)\s]*$/iu);
+            if (match) return titleType(`(${match[1]})`);
+        }
+        return null;
     }
 
     function serviceTypes(reference, tvEvidence = false, ambiguousBehavior = config?.ambiguousImdbBehavior || 'both') {
@@ -374,52 +420,47 @@
         return String(value || '')
             .normalize('NFKD')
             .replace(/[\u0300-\u036f]/g, '')
-            .replace(/\s*[-–—|]\s*(?:imdb|tmdb|themoviedb|thetvdb)(?:\.com)?\s*$/i, '')
+            .replace(/\s*[-–—|]\s*(?:imdb|tmdb|themoviedb|thetvdb|the movie database(?:\s*\(tmdb\))?)(?:\.com)?\s*$/i, '')
             .toLowerCase()
-            .replace(/[^a-z0-9]+/g, ' ')
+            .replace(/[^\p{L}\p{N}]+/gu, ' ')
             .trim();
     }
 
-    function comparableTitleForLink(link, container) {
-        const heading = link.querySelector?.('h1, h2, h3, h4, [role="heading"]')
-            || container?.querySelector?.('h1, h2, h3, h4, [role="heading"]');
-        return normalizeComparableTitle(textWithoutControls(heading));
+    function comparableTitleForLink(link) {
+        return normalizeComparableTitle(textWithoutControls(link.querySelector?.(HEADING) || link));
     }
 
-    function buildExplicitPeerIndex() {
+    function buildExplicitPeerIndex(links = document.querySelectorAll(LINK_SELECTOR)) {
         const index = new Map();
-        if (!location.hostname.includes('google.') && !location.hostname.includes('duckduckgo.com')) {
-            return index;
-        }
-        for (const candidate of document.querySelectorAll(LINK_SELECTOR)) {
-            if (!isAnchorNode(candidate)) continue;
-            const candidateContainer = findResultContainer(candidate);
-            if (!candidateContainer) continue;
-            const reference = extractMediaReference(candidate, candidateContainer);
+        for (const candidate of links) {
+            if (!isAnchorNode(candidate) || (candidate.matches && !candidate.matches(PEERS))) continue;
+            const reference = extractMediaReference(candidate);
             if (!reference?.type) continue;
-            const title = comparableTitleForLink(candidate, candidateContainer);
-            if (!title) continue;
+            const title = comparableTitleForLink(candidate);
+            if (!title || /^\d{4}$/.test(title)) continue;
             if (!index.has(title)) index.set(title, new Set());
             index.get(title).add(reference.type);
         }
         return index;
     }
 
-    function explicitPeerTypes(link, container, peerIndex) {
-        if (!location.hostname.includes('google.') && !location.hostname.includes('duckduckgo.com')) {
-            return [];
-        }
-        const targetTitle = comparableTitleForLink(link, container);
-        if (!targetTitle) return [];
-        const types = peerIndex?.get(targetTitle) || new Set();
-        return ['movie', 'tv'].filter(type => types.has(type));
+    function resolveTypes(reference, link, container, peerIndex) {
+        if (reference.type) return { types: [reference.type], check: [reference.type] };
+        const known = knownType(reference.id);
+        if (known) return { types: [known], check: [known], reason: 'Confirmed on IMDb' };
+        const explicit = reference.hint || (link && typeForLink(link, container));
+        if (explicit) return { types: [explicit], check: [explicit], reason: 'Type in the title or its label' };
+        const peers = link && peerIndex?.get(comparableTitleForLink(link));
+        // A peer is only a hint. Check both cached libraries for an exact IMDb match.
+        if (peers?.size === 1) return { types: [...peers], check: services, reason: 'Matching result title · check the year' };
+        return { types: serviceTypes(reference), check: services, reason: 'Type uncertain · choose movie or series' };
     }
 
     function linkPlacementScore(link) {
         const text = textWithoutControls(link);
         let score = Math.min(text.length, 60);
-        if (link.querySelector('h1, h2, h3, h4, [role="heading"]')) score += 200;
-        if (link.closest('h1, h2, h3, h4, [role="heading"]')) score += 150;
+        if (link.querySelector(HEADING)) score += 200;
+        if (link.closest(HEADING)) score += 150;
         if (/^imdb$/i.test(text)) score -= 100;
         if (/^https?:\/\//i.test(text) || /imdb\.com\s*[›>]/i.test(text)) score -= 80;
         return score;
@@ -436,7 +477,15 @@
     const controlState = new WeakMap();
     const knownContainers = new WeakSet();
 
+    // A placement check and its search scope often inspect the same header.
+    let flipCache;
     function isVerticallyFlipped(element) {
+        if (!flipCache) return readFlip(element);
+        if (!flipCache.has(element)) flipCache.set(element, readFlip(element));
+        return flipCache.get(element);
+    }
+
+    function readFlip(element) {
         if (!element) return false;
         let transform = element.style?.transform || '';
         try {
@@ -454,8 +503,7 @@
     }
 
     function findPlacementTarget(link, container) {
-        if (location.hostname.includes('google.')
-            && link.querySelector?.('h1, h2, h3, h4, [role="heading"]')) {
+        if (isGoogle && link.querySelector?.(HEADING)) {
             // Google currently flips part of each organic-result header to
             // reorder the site line and title, then overlays its three-dot menu
             // on that same block. Inserting beside the link inherits the flip
@@ -472,7 +520,7 @@
     }
 
     function controlSearchScope(container) {
-        if (location.hostname.includes('google.')) {
+        if (isGoogle) {
             for (let node = container, depth = 0;
                 node && depth < 4;
                 node = node.parentElement, depth += 1) {
@@ -491,7 +539,7 @@
         // and our control. Treat the placement as stable while both remain in
         // order under the same parent; otherwise every hover removes and then
         // recreates the button.
-        return location.hostname.includes('google.')
+        return isGoogle
             && wrapper.parentElement === target.parentElement
             && Boolean(target.compareDocumentPosition?.(wrapper) & 4);
     }
@@ -514,28 +562,21 @@
         return ownerHref === link.href && storedSignature === signature;
     }
 
-    function isReusableControl(wrapper, link, container, signature) {
-        return hasMatchingControlMetadata(wrapper, link, signature)
-            && isCurrentPlacement(wrapper, link, container);
-    }
-
-    function createMDBListButtons(reference, types, link, container, signature) {
+    function createResultControl(reference, link, container) {
+        addStyles();
         const wrapper = document.createElement('span');
         wrapper.className = 'mdblist-link-wrap';
         wrapper.dataset.imdbRsControl = 'true';
         wrapper.dataset.mediaKey = referenceKey(reference);
-        for (const type of types) wrapper.appendChild(createServiceButton(reference, type));
-
-        const target = findPlacementTarget(link, container);
-        target.insertAdjacentElement('afterend', wrapper);
-        rememberControl(wrapper, link, container, signature);
+        findPlacementTarget(link, container).insertAdjacentElement('afterend', wrapper);
         return wrapper;
     }
 
     const librarySnapshots = new Map();
     const libraryInFlight = new Map();
     let libraryGeneration = 0;
-    const libraryButtons = new Set();
+    const controls = new Map();
+
     function indexLibraryItems(rows = []) {
         const items = new Map();
         for (const row of rows) {
@@ -548,137 +589,277 @@
         return items;
     }
 
-    function updateLibraryButton(button) {
-        const { reference, type, service, label } = button._library;
-        const snapshot = librarySnapshots.get(type);
-        const exact = !(reference.source === 'tvdb' && type === 'movie')
-            && (reference.source === 'imdb' || /^\d+$/.test(reference.id));
-        const matched = exact ? snapshot?.items?.get(`${reference.source}:${reference.id}`) : null;
-        button._library.item = matched;
-        const text = matched ? `✓ In ${service}` : label;
-        if (button.textContent !== text) button.textContent = text;
-        let hint = `Show this title in ${service}`;
-        if (matched) hint = `Already in ${service} · ${matched.monitored ? 'Monitored' : 'Unmonitored'} · ${matched.hasFile ? 'Files available' : 'No files yet'}; open title`;
-        else if (snapshot?.state === 'ready') hint += exact ? ' · Not in library' : ' · Library status needs an exact ID';
-        else if (snapshot?.state === 'unavailable') hint += ' · Library status unavailable';
-        else if (snapshot?.state === 'unconfigured') hint += ' · Configure library status in the Tampermonkey menu';
-        button.title = hint;
-        button.setAttribute('aria-label', hint);
+    const serviceNames = { movie: 'Radarr', tv: 'Sonarr' };
+    const services = ['movie', 'tv'];
+    function exactId(reference) {
+        return reference.source === 'imdb' || (reference.source === 'tmdb' || reference.type === 'tv')
+            && /^\d+$/.test(reference.id);
     }
 
-    function refreshLibraryStatus() {
-        for (const button of libraryButtons) {
-            if (!button.isConnected) { libraryButtons.delete(button); continue; }
-            updateLibraryButton(button);
+    function match(reference, type) {
+        return exactId(reference) && librarySnapshots.get(type)?.items?.get(`${reference.source}:${reference.id}`);
+    }
+
+    function decision({ reference, types, reason }) {
+        if (reference.type) return { types, reason: reference.parent ? 'Parent series on IMDb' : 'Title page or provider URL' };
+        const matches = services.filter(type => match(reference, type));
+        if (matches.length) return { types: matches, reason: 'Exact IMDb ID in your library' };
+        return { types, reason };
+    }
+
+    function describe(reference, type, pageLevel) {
+        const item = match(reference, type);
+        const service = serviceNames[type];
+        const state = librarySnapshots.get(type)?.state;
+        const label = item ? `✓ In ${service}` : pageLevel ? `${exactId(reference) ? 'Add to' : 'Search'} ${service}` : service;
+        let status;
+        if (item) status = `${item.monitored ? 'Monitored' : 'Unmonitored'} · ${item.hasFile ? 'Files available' : 'No files yet'}`;
+        else if (!exactId(reference)) status = 'Title search · Library status needs an exact ID';
+        else if (state === 'ready') status = 'Not in library';
+        else if (state === 'unavailable') status = 'Library status unavailable';
+        else if (state === 'unconfigured' || !loaderConfig.readLibrary) status = 'Library status not configured';
+        else status = 'Checking library…';
+        const action = item?.titleSlug ? 'Open title' : 'Search';
+        const hint = `${item ? 'Already in' : 'Show this title in'} ${service} · ${status} · ${action}`;
+        return { label, hint, status, item, action };
+    }
+
+    function openTitle(reference, type) {
+        const base = type === 'tv' ? config.sonarrBaseUrl : config.radarrBaseUrl;
+        const item = match(reference, type);
+        const destination = item?.titleSlug
+            ? `${base}/${type === 'tv' ? 'series' : 'movie'}/${encodeURIComponent(item.titleSlug)}`
+            : `${base}/add/new?term=${encodeURIComponent(reference.term)}`;
+        window.open(destination, '_blank', 'noopener');
+    }
+
+    function actionButton(type, handler) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = type === 'more' ? 'imdb-rs-more' : 'mdblist-btn';
+        button.dataset.service = type;
+        button.append(icon(type), document.createTextNode(''));
+        button.addEventListener('click', event => {
+            event.preventDefault();
+            event.stopPropagation();
+            handler(button);
+        });
+        return button;
+    }
+
+    function paintButton(button, info) {
+        if (button.lastChild?.nodeType !== 3 || button.childNodes.length !== 2) {
+            button.replaceChildren(icon(button.dataset.service), document.createTextNode(info.label));
+        } else if (button.lastChild.data !== info.label) button.lastChild.data = info.label;
+        if (button.title !== info.hint) {
+            button.title = info.hint;
+            button.setAttribute('aria-label', info.hint);
+        }
+        button.toggleAttribute('data-present', Boolean(info.item));
+    }
+
+    function renderControl(group) {
+        const { root, reference, pageLevel, more } = group;
+        const { types, reason } = decision(group);
+        const previous = [...root.children].filter(child => child !== more && child.matches('.mdblist-btn'));
+        // Keep focused controls alive through late metadata and library responses.
+        const active = root.getRootNode().activeElement;
+        const keep = new Set();
+        for (const type of types) {
+            let button = previous.find(b => b.dataset.service === type);
+            if (!button) {
+                button = actionButton(type, () => openTitle(group.reference, type));
+                root.insertBefore(button, type === 'movie' ? root.firstChild : more);
+            }
+            keep.add(button);
+            paintButton(button, describe(reference, type, pageLevel));
+        }
+        for (const button of previous) {
+            if (keep.has(button)) continue;
+            if (button === active) keep.values().next().value.focus({ preventScroll: true });
+            button.remove();
+        }
+        if (more.title !== reason) more.title = reason;
+        if (details?.group === group) updateDetails();
+    }
+
+    function configureControl(root, reference, routing, pageLevel = false) {
+        let group = controls.get(root);
+        if (!group) {
+            const more = actionButton('more', () => showDetails(group));
+            more.setAttribute('aria-label', 'Title details and options');
+            more.setAttribute('aria-haspopup', 'dialog');
+            root.setAttribute('role', 'group');
+            root.setAttribute('aria-label', 'Media library');
+            root.appendChild(more);
+            group = { root, more, pageLevel };
+            controls.set(root, group);
+        }
+        Object.assign(group, { reference, ...routing });
+        renderControl(group);
+    }
+
+    function servicesToCheck(group) {
+        return details?.group === group && !group.reference.type ? services : group.check;
+    }
+
+    function refreshLibraryStatus(force = false) {
+        const types = new Set();
+        for (const [root, group] of controls) {
+            if (!root.isConnected) {
+                if (details?.group === group) details.dialog.close();
+                controls.delete(root);
+                continue;
+            }
+            if (force) renderControl(group);
+            if (!exactId(group.reference)) continue;
+            for (const type of servicesToCheck(group)) types.add(type);
         }
         if (typeof loaderConfig.readLibrary !== 'function') return;
-        const types = new Set([...libraryButtons].map(button => button._library.type));
         for (const type of types) {
             if (libraryInFlight.has(type)) continue;
             const snapshot = librarySnapshots.get(type);
             const ttl = snapshot?.state === 'ready' ? 5 * 60_000 : 60_000;
             if (snapshot && Date.now() - snapshot.at < ttl) continue;
             const generation = libraryGeneration;
-            // A second manual refresh can supersede this read before it starts.
             const request = Promise.resolve().then(() => {
                 if (generation === libraryGeneration) return loaderConfig.readLibrary(type);
             });
             libraryInFlight.set(type, request);
-            request.then(result => {
-                if (generation !== libraryGeneration) return;
-                librarySnapshots.set(type, { state: result.state, at: Date.now(),
-                    items: result.state === 'ready' ? indexLibraryItems(result.rows) : null });
-            }, () => {
-                if (generation === libraryGeneration) librarySnapshots.set(type, { state: 'unavailable', at: Date.now() });
-            }).then(() => {
+            request.catch(() => ({ state: 'unavailable' })).then(result => {
                 if (generation !== libraryGeneration) return;
                 libraryInFlight.delete(type);
-                for (const button of libraryButtons) {
-                    if (!button.isConnected) libraryButtons.delete(button);
-                    else if (button._library.type === type) updateLibraryButton(button);
+                const ready = result?.state === 'ready' && Array.isArray(result.rows);
+                librarySnapshots.set(type, {
+                    state: ready ? 'ready' : result?.state === 'unconfigured' ? 'unconfigured' : 'unavailable',
+                    at: ready && Number.isFinite(result.at) ? result.at : Date.now(),
+                    items: ready ? indexLibraryItems(result.rows) : null
+                });
+                for (const [root, group] of controls) {
+                    if (!root.isConnected) {
+                        if (details?.group === group) details.dialog.close();
+                        controls.delete(root);
+                    } else if (servicesToCheck(group).includes(type)
+                        || (group.reference.source === 'imdb' && match(group.reference, type))) renderControl(group);
                 }
             });
         }
     }
 
-    function createServiceButton(reference, type, pageLevel = false) {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.className = 'mdblist-btn';
-        const service = type === 'tv' ? 'Sonarr' : 'Radarr';
-        const baseUrl = type === 'tv' ? config.sonarrBaseUrl : config.radarrBaseUrl;
-        const label = pageLevel ? `Add to ${service}` : service;
-        button.textContent = label;
-        button._library = { reference, type, service, label, item: null };
-        libraryButtons.add(button);
-        button.title = `Show this title in ${service}`;
-        button.setAttribute('aria-label', button.title);
-        button.addEventListener('click', event => {
-            event.preventDefault();
-            event.stopPropagation();
-            const term = encodeURIComponent(reference.term);
-            const item = button._library.item;
-            const destination = item?.titleSlug
-                ? `${baseUrl}/${type === 'tv' ? 'series' : 'movie'}/${encodeURIComponent(item.titleSlug)}`
-                : `${baseUrl}/add/new?term=${term}`;
-            window.open(destination, '_blank', 'noopener');
-        });
-        updateLibraryButton(button);
-        return button;
+    let details = null;
+    function updateDetails() {
+        const { group, reason, rows } = details;
+        const { reference } = group;
+        const choice = decision(group);
+        reason.textContent = choice.reason;
+        for (const { type, button, status } of rows) {
+            const info = describe(reference, type, true);
+            const kind = type === 'tv' ? 'Series' : 'Movie';
+            paintButton(button, { ...info, label: `${kind} · ${info.action === 'Search' ? 'Search' : 'Open'} ${serviceNames[type]}` });
+            status.textContent = info.status;
+        }
     }
 
-    function createProviderPageControl(reference, types, signature) {
+    function showDetails(group) {
+        if (details) return;
         const host = document.createElement('div');
-        host.id = PAGE_CONTROL_ID;
-        host.dataset.signature = signature;
-        host.setAttribute('aria-label', 'Add this title to Radarr or Sonarr');
-        // Inline-important host geometry and a shadow root keep provider CSS
-        // and hover rules from hiding or restyling this floating control.
-        host.style.cssText = 'all:initial!important;display:block!important;position:fixed!important;'
-            + 'right:16px!important;top:12px!important;margin:0!important;padding:0!important;'
-            + 'visibility:visible!important;opacity:1!important;transform:none!important;'
-            + 'pointer-events:auto!important;z-index:2147483647!important';
-
+        host.id = 'imdb-rs-details';
         const shadow = host.attachShadow({ mode: 'open' });
         const style = document.createElement('style');
-        style.textContent = `
-            :host { color-scheme: light; }
-            .control {
-                align-items: center;
-                background: rgba(20, 20, 20, 0.92);
-                border: 1px solid rgba(255, 255, 255, 0.28);
-                border-radius: 10px;
-                box-shadow: 0 4px 18px rgba(0, 0, 0, 0.3);
-                box-sizing: border-box;
-                display: flex;
-                gap: 7px;
-                padding: 8px;
+        style.textContent = controlCSS + `
+            :host { color-scheme: light dark; }
+            dialog { box-sizing:border-box; width:min(360px, calc(100vw - 24px)); padding:18px;
+                margin:auto; color:CanvasText; background:Canvas; border:1px solid #8886;
+                border-radius:18px; font:14px/1.45 system-ui, sans-serif; box-shadow:0 12px 50px #0003; }
+            dialog::backdrop { background:rgba(12,18,30,.38); }
+            header, footer { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+            h2 { margin:0; font-size:17px; overflow-wrap:anywhere; }
+            p { margin:4px 0 0; font-size:13px; overflow-wrap:anywhere; }
+            section, footer { margin-top:14px; padding-top:14px; border-top:1px solid #8885; }
+            footer { font-size:12px; }
+            button:not(.mdblist-btn) { background:transparent; color:inherit; border:1px solid #8887;
+                font:inherit; min-height:36px; border-radius:12px; cursor:pointer; padding:6px 10px; }
+            @media (pointer:coarse) { button:not(.mdblist-btn) {min-height:44px} }
+        `;
+        const dialog = document.createElement('dialog');
+        dialog.setAttribute('aria-labelledby', 'heading');
+        function append(parent, tag, text) {
+            const child = document.createElement(tag);
+            if (text) child.textContent = text;
+            parent.appendChild(child);
+            return child;
+        }
+        const header = append(dialog, 'header');
+        const link = controlState.get(group.root)?.owner;
+        const title = textWithoutControls(group.pageLevel ? document.querySelector('h1') : link?.querySelector(HEADING) || link);
+        append(header, 'h2', title && title.length <= 100 ? title : 'Title options').id = 'heading';
+        append(header, 'button', 'Done').onclick = () => dialog.close();
+        const reason = append(dialog, 'p');
+        const reference = group.reference;
+        const provider = { imdb: 'IMDb', tmdb: 'TMDB', tvdb: 'TVDB' }[reference.source];
+        append(dialog, 'p', `${provider} · ${reference.id}`);
+        const rows = [];
+        for (const type of reference.type ? [reference.type] : services) {
+            const row = append(dialog, 'section');
+            const button = actionButton(type, () => {
+                openTitle(reference, type);
+                dialog.close();
+            });
+            row.appendChild(button);
+            const status = append(row, 'p');
+            status.setAttribute('aria-live', 'polite');
+            rows.push({ type, button, status });
+        }
+        const footer = append(dialog, 'footer');
+        append(footer, 'span', `Core ${CORE_VERSION}`);
+        if (loaderConfig.refreshLibrary && exactId(reference)) {
+            append(footer, 'button', 'Refresh status').onclick = e => {
+                if (e.isTrusted) loaderConfig.refreshLibrary();
+            };
+        }
+        if (loaderConfig.checkForUpdate) {
+            append(footer, 'button', 'Check for updates').onclick = e => {
+                if (e.isTrusted) loaderConfig.checkForUpdate();
+            };
+        }
+        shadow.append(style, dialog);
+        document.documentElement.appendChild(host);
+        details = { group, dialog, rows, reason };
+        dialog.addEventListener('close', () => {
+            details = null;
+            host.remove();
+            if (group.more.isConnected) group.more.focus({ preventScroll: true });
+        }, { once: true });
+        dialog.addEventListener('click', event => {
+            if (event.target !== dialog) return;
+            const rect = dialog.getBoundingClientRect();
+            if (event.clientX < rect.left || event.clientX > rect.right ||
+                event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
+        });
+        updateDetails();
+        dialog.showModal();
+        refreshLibraryStatus();
+    }
+
+    function createProviderPageControl() {
+        const host = document.createElement('div');
+        host.id = PAGE_CONTROL_ID;
+        host.style.cssText = 'all:initial!important;display:block!important;position:fixed!important;'
+            + 'right:max(12px,env(safe-area-inset-right))!important;top:calc(10px + env(safe-area-inset-top))!important;'
+            + 'max-width:calc(100vw - 24px)!important;z-index:2147483647!important';
+        const shadow = host.attachShadow({ mode: 'open' });
+        const style = document.createElement('style');
+        style.textContent = controlCSS + `
+            .imdb-rs-actions { background:Canvas; padding:5px; border:1px solid #8886;
+                box-sizing:border-box; border-radius:22px; justify-content:flex-end;
+                box-shadow:0 3px 14px #0002; }
+            .mdblist-btn { min-height:34px !important; font-size:13px !important; }
+            @media (pointer:coarse) {
+                .mdblist-btn { min-height:44px !important; }
             }
-            button {
-                align-items: center;
-                appearance: none;
-                background: #fff;
-                border: 1px solid #bbb;
-                border-radius: 5px;
-                box-sizing: border-box;
-                color: #111;
-                cursor: pointer;
-                display: inline-flex;
-                font: 600 13px/1.2 system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-                justify-content: center;
-                min-height: 32px;
-                opacity: 1;
-                padding: 5px 10px;
-                transform: none;
-                visibility: visible;
-                white-space: nowrap;
-            }
-            button:hover { background: #eee; filter: none; opacity: 1; visibility: visible; }
-            button:focus-visible { outline: 2px solid #4c9ffe; outline-offset: 2px; }
         `;
         const control = document.createElement('div');
-        control.className = 'control';
-        for (const type of types) control.appendChild(createServiceButton(reference, type, true));
+        control.className = 'imdb-rs-actions';
         shadow.append(style, control);
         document.documentElement.appendChild(host);
         return host;
@@ -691,13 +872,15 @@
             existing?.remove();
             return;
         }
-
-        const types = serviceTypes(reference);
-        const signature = controlSignature(referenceKey(reference), reference, types);
-        if (existing?.dataset.signature === signature) return;
-        existing?.remove();
-
-        createProviderPageControl(reference, types, signature);
+        const host = existing || createProviderPageControl();
+        const control = host.shadowRoot?.querySelector('.imdb-rs-actions');
+        if (!control) return;
+        const routing = resolveTypes(reference);
+        const signature = controlSignature(referenceKey(reference), reference, routing.types);
+        if (host.dataset.signature === signature) return;
+        if (details?.group.root === control) details.dialog.close();
+        host.dataset.signature = signature;
+        configureControl(control, reference, routing, true);
     }
 
     function linksInContainer(container) {
@@ -714,7 +897,7 @@
         const groups = new Map();
         for (const link of linksInContainer(container)) {
             if (!isAnchorNode(link)) continue;
-            const reference = extractMediaReference(link, container);
+            const reference = extractMediaReference(link);
             if (!reference) continue;
             const key = referenceKey(reference);
             if (!groups.has(key)) groups.set(key, []);
@@ -749,20 +932,11 @@
             const preferred = candidates.reduce((best, candidate) =>
                 linkPlacementScore(candidate.link) > linkPlacementScore(best.link) ? candidate : best
             );
-            const peerTypes = preferred.reference.type
-                ? []
-                : explicitPeerTypes(preferred.link, container, peerIndex);
-            const types = peerTypes.length
-                ? peerTypes
-                : serviceTypes(
-                    preferred.reference,
-                    !preferred.reference.type && hasTVEvidenceForLink(preferred.link, container)
-                );
-            const signature = controlSignature(key, preferred.reference, types);
+            const routing = resolveTypes(preferred.reference, preferred.link, container, peerIndex);
+            const signature = controlSignature(key, preferred.reference, routing.types);
             const existing = controlsByKey.get(key) || [];
-            let current = existing.find(wrapper =>
-                isReusableControl(wrapper, preferred.link, container, signature)
-            );
+            let current = existing.find(wrapper => controls.has(wrapper) &&
+                isCurrentPlacement(wrapper, preferred.link, container));
             for (const wrapper of existing) {
                 if (wrapper !== current) wrapper.remove();
             }
@@ -775,17 +949,12 @@
                 if (owner?.isConnected && linkPlacementScore(preferred.link) <= linkPlacementScore(owner)) continue;
                 other.remove();
             }
-            if (!current) {
-                current = createMDBListButtons(
-                    preferred.reference,
-                    types,
-                    preferred.link,
-                    container,
-                    signature
-                );
-            } else {
+            if (!current) current = createResultControl(preferred.reference, preferred.link, container);
+            if (!hasMatchingControlMetadata(current, preferred.link, signature) ||
+                controlState.get(current)?.owner !== preferred.link) {
                 rememberControl(current, preferred.link, container, signature);
             }
+            configureControl(current, preferred.reference, routing);
             googleOwners?.set(key, current);
         }
     }
@@ -796,14 +965,9 @@
         }
     }
 
-    function collectContainers(root, containers) {
-        if (!(isDocumentNode(root) || isElementNode(root))) return;
+    function collectContainers(root, containers, links = linksInContainer(root)) {
         const known = knownContainer(root);
         if (known) containers.add(known);
-
-        const links = [];
-        if (isElementNode(root) && root.matches(LINK_SELECTOR)) links.push(root);
-        links.push(...root.querySelectorAll(LINK_SELECTOR));
         for (const link of links) {
             if (!isAnchorNode(link)) continue;
             const container = findResultContainer(link);
@@ -814,33 +978,40 @@
     let peerIndexCache = null;
     let peerIndexDirty = true;
     function processRoots(roots) {
-        // On the official providers, avoid decorating every poster/title link.
-        // Only canonical title pages receive one page-level action group.
         if (providerPage) {
             reconcileProviderPageControl();
             refreshLibraryStatus();
             return;
         }
         const containers = new Set();
-        for (const root of roots) collectContainers(root, containers);
-        if (!containers.size) return;
-        if (peerIndexDirty || !peerIndexCache) {
-            peerIndexCache = buildExplicitPeerIndex();
+        if (usePeers && peerIndexDirty) {
+            // Share the candidate scan, including when the last peer was removed.
+            const links = document.querySelectorAll(LINK_SELECTOR);
+            peerIndexCache = buildExplicitPeerIndex(links);
             peerIndexDirty = false;
-            // A new explicit peer can change earlier ambiguous IMDb controls.
-            if (location.hostname.includes('google.') || location.hostname.includes('duckduckgo.com')) {
-                collectContainers(document, containers);
+            collectContainers(document, containers, links);
+            for (const root of roots) {
+                const known = knownContainer(root);
+                if (known) containers.add(known);
             }
+        } else {
+            for (const root of roots) collectContainers(root, containers);
         }
-        // Index existing Google owners once per batch, rather than once per title.
-        const googleOwners = location.hostname.includes('google.') ? new Map() : null;
+        if (!containers.size && !controls.size) return;
+        const googleOwners = isGoogle ? new Map() : null;
         if (googleOwners) {
             for (const wrapper of document.querySelectorAll(CONTROL_SELECTOR)) {
-                if (controlState.get(wrapper)?.owner?.isConnected) googleOwners.set(wrapper.dataset.mediaKey, wrapper);
+                const owner = controlState.get(wrapper)?.owner;
+                if (owner?.isConnected && owner.matches(LINK_SELECTOR)) googleOwners.set(wrapper.dataset.mediaKey, wrapper);
                 else wrapper.remove();
             }
         }
-        for (const container of containers) reconcileContainer(container, peerIndexCache, googleOwners);
+        if (isGoogle) flipCache = new WeakMap();
+        try {
+            for (const container of containers) reconcileContainer(container, peerIndexCache, googleOwners);
+        } finally {
+            flipCache = null;
+        }
         refreshLibraryStatus();
     }
 
@@ -852,10 +1023,14 @@
         const roots = Array.from(queuedRoots).filter(root =>
             isDocumentNode(root) || (isElementNode(root) && root.isConnected)
         );
+        const queued = queuedRoots;
         queuedRoots = new Set();
-        const outermostRoots = roots.filter(root => !roots.some(other =>
-            other !== root && typeof other.contains === 'function' && other.contains(root)
-        ));
+        const outermostRoots = roots.filter(root => {
+            for (let parent = root.parentNode; parent; parent = parent.parentNode) {
+                if (queued.has(parent)) return false;
+            }
+            return true;
+        });
         processRoots(outermostRoots);
     }
 
@@ -877,7 +1052,7 @@
 
     function isOwnedNode(node) {
         const element = isElementNode(node) ? node : node?.parentElement;
-        return Boolean(element?.closest?.(`${CONTROL_SELECTOR}, #${PAGE_CONTROL_ID}, #mdblist-userscript-styles`));
+        return Boolean(element?.closest?.(`${CONTROL_SELECTOR}, #${PAGE_CONTROL_ID}, #mdblist-userscript-styles, #imdb-rs-details`));
     }
 
     const PROVIDER_METADATA = 'h1, title, script[type="application/ld+json"]';
@@ -901,18 +1076,33 @@
                 continue;
             }
             const target = isElementNode(mutation.target) ? mutation.target : mutation.target?.parentElement;
-            if (mutation.type === 'attributes' && mutation.attributeName === 'href') {
-                // Include previously enhanced containers when a media link changes to a non-media URL.
-                if (target?.matches?.(LINK_SELECTOR)) { peerIndexDirty = true; queueRoot(target); }
+            if (mutation.type === 'attributes') {
+                if (mutation.attributeName === 'itemtype') {
+                    queueContainingKnownContainer(target);
+                    continue;
+                }
+                if (!isAnchorNode(target)) continue;
+                const wasMedia = mutation.attributeName === 'href' && /imdb\.com\/title\/|themoviedb\.org\/|thetvdb\.com\//.test(mutation.oldValue || '');
+                if (!target.matches(LINK_SELECTOR) && !wasMedia) continue;
+                if (mutation.attributeName === 'href') {
+                    if (target.matches(PEERS) || /themoviedb\.org\/|thetvdb\.com\//.test(mutation.oldValue || '')) peerIndexDirty = true;
+                    if (isGoogle && wasMedia && !target.matches(LINK_SELECTOR)) queueRoot(document);
+                }
+                queueRoot(target);
                 queueContainingKnownContainer(target);
-                if (target?.parentElement) queueContainingKnownContainer(target.parentElement);
-                peerIndexDirty = true;
                 continue;
             }
-            if (target?.closest?.('h1, h2, h3, h4, [role="heading"]')
-                || changed.some(node => touchesSelector(node, LINK_SELECTOR + ', h1, h2, h3, h4, [role="heading"]'))) {
+            const heading = target?.closest?.(HEADING);
+            const peer = target?.closest?.(PEERS);
+            if (usePeers && (peer || heading?.querySelector(PEERS) || changed.some(node => touchesSelector(node, PEERS)))) {
                 peerIndexDirty = true;
-                if (target) queueRoot(target);
+                queueRoot(target);
+            } else if (heading || changed.some(node => touchesSelector(node, LINK_SELECTOR + ', ' + HEADING))) {
+                queueRoot(target?.closest?.(LINK_SELECTOR) || target);
+            }
+            // Restoring a duplicate's remaining owner needs a fresh candidate scan.
+            if (isGoogle && mutation.removedNodes?.length && [...mutation.removedNodes].some(node => touchesSelector(node, LINK_SELECTOR))) {
+                queueRoot(document);
             }
             queueContainingKnownContainer(target);
         }
@@ -948,13 +1138,16 @@
         return;
     }
 
-    if (!providerPage) addStyles();
     processRoots([document]);
 
     // Mutation handling covers staged links, href changes, and provider metadata.
     // Tab/page restoration remains a recovery point without timed startup rescans.
     const reconcilePage = () => {
-        // Focus refreshes library status without invalidating unchanged page data.
+        // A title page opened in another tab may have confirmed an IMDb ID.
+        if (!providerPage && knownTypes.size && loaderConfig.resetTitleCache) {
+            loaderConfig.resetTitleCache();
+            knownTypes.clear();
+        }
         queueRoot(document);
     };
     const navigate = () => {
@@ -964,7 +1157,8 @@
     };
     globalThis.addEventListener?.('popstate', navigate);
     globalThis.addEventListener?.('hashchange', navigate);
-    for (const name of ['pushState', 'replaceState']) {
+    // Inline buttons depend on DOM changes. Only a provider needs URL-only navigation.
+    for (const name of providerPage ? ['pushState', 'replaceState'] : []) {
         const original = globalThis.history?.[name];
         if (typeof original !== 'function') continue;
         try {
@@ -985,7 +1179,8 @@
     const observer = new MutationObserver(handleMutations);
     observer.observe(document.documentElement, {
         attributes: true,
-        attributeFilter: ['href', 'type'],
+        attributeFilter: providerPage ? ['type'] : ['href', 'aria-label', 'title', 'itemtype'],
+        attributeOldValue: !providerPage,
         characterData: true,
         childList: true,
         subtree: true
@@ -995,6 +1190,6 @@
         libraryGeneration++;
         librarySnapshots.clear();
         libraryInFlight.clear();
-        refreshLibraryStatus();
+        refreshLibraryStatus(true);
     } });
 })();
