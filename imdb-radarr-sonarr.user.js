@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Shared Core)
 // @namespace    shared.imdb.radarr.sonarr
-// @version      5.8.0
+// @version      5.8.1
 // @description  Adds Radarr and Sonarr controls for canonical IMDb, TMDB, and TVDB titles using loader-provided endpoints.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -18,7 +18,7 @@
 (function () {
     'use strict';
 
-    const CORE_VERSION = '5.8.0';
+    const CORE_VERSION = '5.8.1';
     const INSTANCE_KEY = Symbol.for('shared.imdb.radarr.sonarr.instance');
     if (globalThis[INSTANCE_KEY]) return;
 
@@ -696,7 +696,9 @@
             group = { root, more, pageLevel };
             controls.set(root, group);
         }
+        const changedHeading = isGoogle && !pageLevel && group.heading !== routing.heading;
         Object.assign(group, { reference, ...routing });
+        if (changedHeading) group.searchTitle = group.heading && searchHeading(group);
         renderControl(group);
     }
 
@@ -934,13 +936,21 @@
         return words ? { query, type, words } : null;
     }
 
-    function searchCandidate(group, intent) {
-        if (!group.heading) return null;
+    function searchHeading(group) {
         const title = group.heading.replace(/\s*[-–—|]\s*(?:IMDb|TMDB|TheTVDB(?:\.com)?|The Movie Database(?: \(TMDB\))?)\s*$/i, '').trim();
         const base = title.replace(/\s*\((?:(?:TV |Mini|Limited )?(?:Series|Mini[ -]?Series|Show|Movie|Film|Special)\b|(?:19|20)\d\d\b)[^)]*\)?\s*$/i, '');
         const name = normalizeComparableTitle(base);
         if (!name || /^(?:imdb|thetvdb|tmdb|tvdb)$/.test(name)) return null;
         const year = title.slice(base.length).match(/\b(?:19|20)\d{2}\b/)?.[0];
+        // Google can cut the heading midway through IMDb's type and date range.
+        // The action already identifies the service. Keep the release year legible.
+        const label = year ? `${base.trim()} (${year})` : title;
+        return { title: label, name, year };
+    }
+
+    function searchCandidate(group, intent) {
+        if (!group.searchTitle) return null;
+        const { title, name, year } = group.searchTitle;
         const wanted = intent.words === name ? null : intent.words.match(/\b(?:19|20)\d{2}\b/)?.[0];
         if (wanted && year && wanted !== year) return null;
         const term = wanted ? intent.words.replace(wanted, '').trim().replace(/ +/g, ' ') : intent.words;
@@ -1038,8 +1048,10 @@
             shortcut.owner = group.root;
             group.root.setAttribute('data-promoted', '');
         }
+        const useQueryType = intent.type && group.types.length === 2;
         configureControl(root, group.reference, {
-            types: group.types, check: group.check, reason: group.reason, heading: current.title
+            types: useQueryType ? [intent.type] : group.types, check: group.check,
+            reason: useQueryType ? 'Type in your Google search' : group.reason, heading: current.title
         }, true);
     }
 
