@@ -347,3 +347,20 @@ test('the in-page update action uses the same manual cache bypass as the menu', 
     assert.match(h.storage.get(STORAGE.source), /5\.7\.0/);
     assert.match(h.alerts.at(-1), /5\.7\.0/);
 });
+
+test('only a local page can expose the setup command and it uses the existing prompt flow', () => {
+    for (const hostname of ['www.google.com', 'localhost.example.org', '127.0.0.1', 'localhost']) {
+        const h = runLoader({ hostname });
+        const configure = h.context.IMDB_RS_CONFIG.configureLibrary;
+        if (['localhost', '127.0.0.1'].includes(hostname)) {
+            assert.equal(configure, h.menus.get('Configure library status'));
+            const defaults = [];
+            h.context.window.prompt = (label, initial) => {
+                defaults.push(initial);
+                return label.includes('API key') ? 'fake' : initial;
+            };
+            configure();
+            assert.deepEqual(defaults, ['https://radarr.example.com', '', 'https://sonarr.example.com', '']);
+        } else assert.equal(configure, undefined);
+    }
+});

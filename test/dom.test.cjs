@@ -613,3 +613,92 @@ test('year and full provider suffix distinguish same-name movies and shows', asy
     assert.deepEqual(actions(film), ['Radarr']);
     assert.deepEqual(actions(series), ['Sonarr']);
 });
+
+const shortcut = d => d.querySelector('#imdb-rs-page-control[data-google]')?.shadowRoot;
+test('a Google series shortcut shares the lookup, shows the exact hit and restores inline controls when dismissed', async t => {
+    let complete, requests = 0, opened;
+    const h = setup(t, result('Nocturne (TV Series 2026– ) - IMDb', 'tt26598805'),
+        'https://www.google.com/search?q=Nocturne+TV+Series+IMDb', {
+            readLibrary: () => new Promise(resolve => { requests++; complete = resolve; })
+        });
+    await h.settle();
+    const d = h.w.document;
+    const root = shortcut(d);
+    assert.ok(root);
+    const button = root.querySelector('.mdblist-btn');
+    assert.equal(button.textContent, 'Add to Sonarr');
+    assert.match(root.querySelector('strong').textContent, /Nocturne/);
+    assert.ok(d.querySelector('article [data-promoted]'));
+    assert.equal(requests, 1);
+    complete({ state: 'ready', rows: [{ imdbId:'tt26598805', titleSlug:'nocturne' }] });
+    await h.settle();
+    assert.equal(root.querySelector('.mdblist-btn'), button);
+    assert.equal(button.textContent, '✓ In Sonarr');
+    h.w.open = u => { opened = u; };
+    button.click();
+    assert.equal(opened, 'https://sonarr.example.com/series/nocturne');
+    root.querySelector('.search-title button').click();
+    h.w.dispatchEvent(new h.w.Event('focus'));
+    await h.settle();
+    assert.equal(shortcut(d), undefined);
+    assert.equal(d.querySelector('[data-promoted]'), null);
+    assert.deepEqual(actions(d), ['✓ In Sonarr']);
+});
+
+test('same-name Google releases have a working picker and year-specific queries follow navigation', async t => {
+    const h = setup(t, result('Nocturne (TV Series 2026– )', 'tt26') + result('Nocturne (TV Series 2019)', 'tt19'),
+        'https://www.google.com/search?q=nocturne');
+    await h.settle();
+    const d = h.w.document;
+    const picker = shortcut(d).querySelector('select');
+    assert.equal(picker.options.length, 2);
+    assert.equal(picker.hidden, false);
+    picker.selectedIndex = 1;
+    picker.dispatchEvent(new h.w.Event('change'));
+    let opened;
+    h.w.open = u => { opened = u; };
+    shortcut(d).querySelector('.mdblist-btn').click();
+    assert.match(opened, /tt19$/);
+    h.w.history.pushState({}, '', '/search?q=nocturne+2026');
+    await h.settle();
+    assert.equal(shortcut(d).querySelector('select').hidden, true);
+    shortcut(d).querySelector('.mdblist-btn').click();
+    assert.match(opened, /tt26$/);
+    h.w.history.replaceState({}, '', '/search?q=weather');
+    await h.settle();
+    assert.equal(shortcut(d), undefined);
+    assert.equal(d.querySelector('[data-promoted]'), null);
+});
+
+test('Google promotes a matching movie below unrelated results and drops the shortcut when removed', async t => {
+    const h = setup(t, result('Some other movie (Movie 2023)', 'tt21') + result('Arrival (2016) - IMDb', 'tt22'),
+        'https://www.google.com/search?q=Arrival+2016+imdb', {
+            readLibrary: async type => ({ state:'ready', rows: type === 'movie' ? [{ imdbId:'tt22', titleSlug:'arrival' }] : [] })
+        });
+    await h.settle();
+    const d = h.w.document;
+    assert.deepEqual(actions(shortcut(d)), ['✓ In Radarr']);
+    assert.ok(d.querySelector('article:last-of-type [data-promoted]'));
+    d.querySelector('article:last-of-type').remove();
+    await h.settle();
+    assert.equal(shortcut(d), undefined);
+});
+
+test('Google TVDB movie titles can be promoted without looking up a slug or claiming a match', async t => {
+    let requests = 0;
+    const h = setup(t, '<article><a href="https://thetvdb.com/movies/gianmarco-soresi-god-forbid"><h3>Gianmarco Soresi: God Forbid</h3></a></article>',
+        'https://www.google.com/search?q=Gianmarco+Soresi+God+Forbid+site%3Athetvdb.com', {readLibrary() {requests++;}});
+    await h.settle();
+    assert.deepEqual(actions(shortcut(h.w.document)), ['Search Radarr']);
+    assert.equal(requests, 0);
+});
+
+test('unrelated queries, conflicting years, image search and off-Google pages stay inline', async t => {
+    for (const url of ['https://www.google.com/search?q=unrelated','https://www.google.com/search?q=arrival+2025',
+        'https://www.google.com/search?q=arrival&udm=2','https://example.com/search?q=arrival']) {
+        const h = setup(t, result('Arrival (2016)'), url);
+        await h.settle();
+        assert.equal(shortcut(h.w.document), undefined, url);
+        assert.equal(h.w.document.querySelector('[data-promoted]'), null);
+    }
+});
