@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Shared Core)
 // @namespace    shared.imdb.radarr.sonarr
-// @version      5.8.3
+// @version      5.8.4
 // @description  Adds Radarr and Sonarr controls for canonical IMDb, TMDB, and TVDB titles using loader-provided endpoints.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -18,7 +18,7 @@
 (function () {
     'use strict';
 
-    const CORE_VERSION = '5.8.3';
+    const CORE_VERSION = '5.8.4';
     const INSTANCE_KEY = Symbol.for('shared.imdb.radarr.sonarr.instance');
     if (globalThis[INSTANCE_KEY]) return;
 
@@ -404,6 +404,7 @@
             if (node === link || node.contains(link) || node.matches?.(CONTROL_SELECTOR)) continue;
             const label = node.textContent?.trim();
             if (!label || label.length > 48) continue;
+            if (/^(?:\d{1,3}\s+)?(?:seasons?|episodes?)(?:\s+\d{1,3})?$/i.test(label)) return 'tv';
             const match = label.match(/^[·|(\s]*(?:\d{4}\s*[·|–-]?\s*)?(movie|film|filme|pel[ií]cula|tv movie|tv (?:mini[- ]?series|series|show)|limited series|mini[- ]?series|s[eé]rie de tv)\s*(?:[·|–-]?\s*\d{4})?[)\s]*$/iu);
             if (match) return titleType(`(${match[1]})`);
         }
@@ -592,6 +593,7 @@
     }
 
     const serviceNames = { movie: 'Radarr', tv: 'Sonarr' };
+    const providerNames = { imdb: 'IMDb', tmdb: 'TMDB', tvdb: 'TVDB', search: 'Title search' };
     const services = ['movie', 'tv'];
     function exactId(reference) {
         if (reference.source === 'imdb') return true;
@@ -702,6 +704,14 @@
         const changedHeading = isGoogle && !pageLevel && group.heading !== routing.heading;
         Object.assign(group, { reference, ...routing });
         if (changedHeading) group.searchTitle = group.heading && searchHeading(group);
+        group.needsHint = !pageLevel && group.types.length === 2 && Boolean(group.searchTitle);
+        if (group.needsHint) {
+            const hint = googleTypeHint(group);
+            if (hint) {
+                group.types = [hint.type];
+                group.reason = hint.reason;
+            }
+        }
         renderControl(group);
     }
 
@@ -804,7 +814,7 @@
         append(header, 'button', 'Done').onclick = () => dialog.close();
         const reason = append(dialog, 'p');
         const reference = group.reference;
-        const provider = { imdb: 'IMDb', tmdb: 'TMDB', tvdb: 'TVDB', search: 'Title search' }[reference.source];
+        const provider = providerNames[reference.source];
         append(dialog, 'p', `${provider} · ${reference.id}`);
         const rows = [];
         for (const type of reference.type ? [reference.type] : services) {
@@ -925,25 +935,29 @@
         configureControl(control, reference, routing, true);
     }
 
-    // Only promote headings that describe the submitted Google search. Never
-    // treat a snippet, the first arbitrary IMDb link, or a search as an ID.
+    // Search words rank existing controls. They never gate a provider link.
+    let lastSearch, currentIntent;
     function searchIntent() {
         if (!isGoogle || location.pathname !== '/search') return null;
+        if (lastSearch === location.search) return currentIntent;
+        lastSearch = location.search;
         const params = new URLSearchParams(location.search);
-        if (params.get('tbm') || (params.get('udm') && params.get('udm') !== '14')) return null;
-        const query = (params.get('q') || '').replace(/\bsite:\S+/gi, '').trim();
-        const type = /\b(?:tv movie|movie|film|filme|pel[ií]cula)\b/iu.test(query) ? 'movie'
-            : /\b(?:tv|series|show|s[eé]rie|miniseries)\b/iu.test(query) ? 'tv' : null;
-        const words = normalizeComparableTitle(query.replace(/\b(?:imdb|tmdb|thetvdb|tvdb)(?:\.com)?\b/gi, ' ')
-            .replace(/\b(?:tv movie|tv (?:mini[- ]?series|series|show)|movie|film|filme|pel[ií]cula|tv|series|show|s[eé]rie|miniseries)\b/giu, ' '));
-        return words ? { query, type, words } : null;
+        const query = params.get('q') || '';
+        const text = query.replace(/\bsite:\S+/gi, '').trim();
+        const general = !params.get('tbm') && (!params.get('udm') || params.get('udm') === '14');
+        const type = /\b(?:tv movie|movie|film|filme|pel[ií]cula)\b/iu.test(text) ? 'movie'
+            : /\b(?:tv|series|show|s[eé]rie|miniseries|seasons?|episodes?)\b/iu.test(text) ? 'tv' : null;
+        const words = normalizeComparableTitle(text.replace(/\b(?:imdb|tmdb|thetvdb|tvdb)(?:\.com)?\b/gi, ' ')
+            .replace(/\b(?:tv movie|tv (?:mini[- ]?series|series|show)|movie|film|filme|pel[ií]cula|tv|series|show|s[eé]rie|miniseries|(?:seasons?|episodes?)(?:\s+\d{1,3})?)\b/giu, ' '));
+        currentIntent = { query, type, words, general };
+        return currentIntent;
     }
 
     function searchHeading(group) {
         const title = group.heading.replace(/\s*[-–—|]\s*(?:IMDb|TMDB|TheTVDB(?:\.com)?|The Movie Database(?: \(TMDB\))?)\s*$/i, '').trim();
         const base = title.replace(/\s*\((?:(?:TV |Mini|Limited )?(?:Series|Mini[ -]?Series|Show|Movie|Film|Special)\b|(?:19|20)\d\d\b)[^)]*\)?\s*$/i, '');
         const name = normalizeComparableTitle(base);
-        if (!name || /^(?:imdb|thetvdb|tmdb|tvdb)$/.test(name)) return null;
+        if (!name || /^(?:imdb|thetvdb|tmdb|tvdb|read more)$/.test(name)) return null;
         const year = title.slice(base.length).match(/\b(?:19|20)\d{2}\b/)?.[0];
         // Google can cut the heading midway through IMDb's type and date range.
         // The action already identifies the service. Keep the release year legible.
@@ -968,51 +982,120 @@
     }
 
     function searchCandidate(group, intent) {
-        if (!group.searchTitle) return null;
+        const { reference } = group;
+        const { types } = decision(group);
+        if (!group.searchTitle) {
+            const title = exactId(reference) ? providerNames[reference.source] + ' · ' + reference.id : reference.term;
+            return { group, types, title, rank: -1 };
+        }
         const { title, name, year } = group.searchTitle;
         const wanted = intent.words === name ? null : intent.words.match(/\b(?:19|20)\d{2}\b/)?.[0];
-        if (wanted && year && wanted !== year) return null;
         const term = wanted ? intent.words.replace(wanted, '').trim().replace(/ +/g, ' ') : intent.words;
-        if (!matchesTitleWords(name, term)) return null;
-        const { types } = decision(group);
-        if (intent.type && !types.includes(intent.type)) return null;
-        const item = types.some(type => match(group.reference, type));
-        // Never give a different year priority just because it is in the library.
-        const rank = (term === name ? 4 : 0) + (wanted && wanted === year ? 2 : 0);
+        const item = types.some(type => match(reference, type));
+        // Prefer a complete title, then reordered words or a title with an extra actor name.
+        let rank = term === name ? 12 : matchesTitleWords(name, term) ? 8
+            : (' ' + term + ' ').includes(' ' + name + ' ') ? 4 + name.length / term.length : 0;
+        if (wanted && year) rank += wanted === year ? 2 : -2;
+        if (intent.type && !types.includes(intent.type)) rank--;
         return { group, title, year, name, rank, item, types };
     }
 
-    // Some Google layouts omit the providers. Only offer a search when the
-    // submitted type and title agree with an independently typed result URL.
-    let hintLinks;
-    function titleSearchCandidate({ type, words }) {
-        if (!type) return null;
-        hintLinks ??= document.querySelectorAll(TITLE_HINTS);
-        for (const link of hintLinks) {
-            let url, path;
-            try {
-                url = new URL(link.href);
-                path = decodeURIComponent(url.pathname);
-            } catch { continue; }
-            if (!/^https?:$/.test(url.protocol)) continue;
-            let title;
-            if (isDomainOrSubdomain(url.hostname, 'wikipedia.org')) {
-                const page = path.replace(/_/g, ' ').match(/^\/wiki\/([^/]+?) \((?:(?:19|20)\d{2} )?(TV series|television series|TV miniseries|film)\)$/i);
-                if (!page || (page[2].toLowerCase() === 'film' ? 'movie' : 'tv') !== type) continue;
-                title = page[1];
-            } else if (url.hostname === 'tv.apple.com') {
-                const page = path.match(/^\/(?:[a-z]{2}\/)?(show|movie)\/([^/]+)\/umc\.cmc\.[a-z0-9]+\/?$/i);
-                if (!page || (page[1].toLowerCase() === 'show' ? 'tv' : 'movie') !== type) continue;
-                title = page[2].replace(/-/g, ' ');
-                const heading = textWithoutControls(link.querySelector(HEADING) || link)
-                    .replace(/^watch\s+/i, '').replace(/\s*[-–—|]\s*apple tv\+?$/i, '');
-                if (normalizeComparableTitle(heading) === normalizeComparableTitle(title)) title = heading;
-            } else continue;
-            if (normalizeComparableTitle(title) !== words) continue;
-            const reference = { source: 'search', id: title, type, term: title };
-            return { title, group: { reference, types: [type], check: [], reason: 'Title and type match your Google search' } };
+    // A typed URL can identify a title even when Google omits a provider.
+    function typedTitle(link) {
+        let url, path;
+        try {
+            url = new URL(link.href);
+            path = decodeURIComponent(url.pathname);
+        } catch { return null; }
+        if (!/^https?:$/.test(url.protocol)) return null;
+        if (isDomainOrSubdomain(url.hostname, 'wikipedia.org')) {
+            const page = path.replace(/_/g, ' ').match(/^\/wiki\/([^/]+?) \((?:((?:19|20)\d{2}) )?(TV series|television series|TV miniseries|film)\)$/i);
+            if (page) return { title: page[1], year: page[2], type: page[3].toLowerCase() === 'film' ? 'movie' : 'tv' };
+        } else if (url.hostname === 'tv.apple.com') {
+            const page = path.match(/^\/(?:[a-z]{2}\/)?(show|movie)\/([^/]+)\/umc\.cmc\.[a-z0-9]+\/?$/i);
+            if (!page) return null;
+            const slug = page[2].replace(/-/g, ' ');
+            const heading = textWithoutControls(link.querySelector(HEADING) || link)
+                .replace(/^watch\s+/i, '').replace(/\s*[-–—|]\s*apple tv\+?$/i, '');
+            const title = normalizeComparableTitle(heading) === normalizeComparableTitle(slug) ? heading : slug;
+            return { title, type: page[1].toLowerCase() === 'show' ? 'tv' : 'movie' };
         }
         return null;
+    }
+
+    // Read a bounded set of result labels once. Never read the whole page's
+    // innerText or initiate a lookup just to classify a title.
+    const RESULT_LABELS = TITLE_HINTS + ', a[href*="imdb.com/title/"][aria-label]';
+    const RESULT_HINTS = RESULT_LABELS + ', a[href] h3, a[href] [role="heading"]';
+    let googleHints, hintSnippets;
+    function resultHints() {
+        if (googleHints) return googleHints;
+        const hints = [];
+        hintSnippets = new WeakSet();
+        const results = document.querySelectorAll(RESULT_HINTS);
+        for (let i = 0; i < Math.min(results.length, 40); i++) {
+            const node = results[i];
+            if (isAnchorNode(node)) {
+                if (node.matches(TITLE_HINTS)) {
+                    const typed = typedTitle(node);
+                    if (typed) hints.push({ ...typed, name: normalizeComparableTitle(typed.title) });
+                } else {
+                    const type = titleType(node.getAttribute('aria-label') || '');
+                    const ref = type && extractMediaReference(node);
+                    if (ref?.source === 'imdb') hints.push({ id: ref.id, type });
+                }
+                continue;
+            }
+            const link = node.closest('a[href]');
+            if (!link?.hostname || link.matches(LINK_SELECTOR + ', ' + TITLE_HINTS)) continue;
+            const heading = node.textContent.slice(0, 180);
+            const card = link.closest('article, [data-sokoban-container], .MjjYud, .g');
+            const snippet = card?.querySelector(HEADING) === node && card.querySelector('[data-sncf], .VwiC3b, p');
+            if (snippet) hintSnippets.add(snippet);
+            const text = heading + ' ' + (snippet ? snippet.textContent.slice(0, 360) : '');
+            const movie = /\b(?:movies?|films?)\b/i.test(text);
+            const tv = /\b(?:episodes?|seasons?|tv series|tv show)\b/i.test(text);
+            if (movie === tv) continue;
+            const name = normalizeComparableTitle(heading.split(/\s*[:|–—(]|\s+-\s+/)[0].replace(/^watch\s+/i, ''));
+            const year = heading.match(/\b(?:19|20)\d{2}\b/)?.[0];
+            hints.push({ name, year, type: movie ? 'movie' : 'tv', host: link.hostname.replace(/^www\./, '') });
+        }
+        googleHints = hints;
+        return hints;
+    }
+
+    function googleTypeHint(group) {
+        const intent = searchIntent();
+        if (!intent?.general) return null;
+        const { name, year } = group.searchTitle;
+        const labels = new Set(), votes = { movie: new Set(), tv: new Set() };
+        for (const hint of resultHints()) {
+            if (hint.id) {
+                if (hint.id === group.reference.id) labels.add(hint.type);
+                continue;
+            }
+            if (hint.name !== name || (year && hint.year && hint.year !== year)) continue;
+            if (hint.host) votes[hint.type].add(hint.host);
+            else labels.add(hint.type);
+        }
+        if (labels.size === 1) return { type: [...labels][0], reason: 'Matching title or IMDb label on Google' };
+        if (labels.size > 1 || (votes.movie.size && votes.tv.size)) return null;
+        for (const type of services) {
+            if (votes[type].size >= 2) return { type, reason: 'Multiple results agree on the title type' };
+        }
+        if (intent.type && (intent.words === name || (year && intent.words === name + ' ' + year))) {
+            return { type: intent.type, reason: 'Type in your Google search' };
+        }
+        return null;
+    }
+
+    function titleSearchCandidate({ type, words, general }) {
+        if (!general || !type || !words) return null;
+        const hint = resultHints().find(h => h.title && h.type === type && h.name === words);
+        if (!hint) return null;
+        const title = hint.title;
+        const reference = { source: 'search', id: title, type, term: title };
+        return { title, group: { reference, types: [type], check: [], reason: 'Title and type match your Google search' } };
     }
 
     let shortcut, dismissedQuery;
@@ -1052,18 +1135,14 @@
         const intent = searchIntent();
         if (shortcut && (!shortcut.host.isConnected || intent?.query !== shortcut.query)) removeShortcut();
         if (dismissedQuery !== intent?.query) dismissedQuery = null;
-        if (!intent || dismissedQuery) return;
+        if (!intent || dismissedQuery === intent.query) return;
 
         const candidates = [];
-        let best = -1;
         for (const group of controls.values()) {
             if (group.pageLevel || !group.root.isConnected) continue;
-            const candidate = searchCandidate(group, intent);
-            if (!candidate || candidate.rank < best) continue;
-            if (candidate.rank > best) candidates.length = 0;
-            candidates.push(candidate);
-            best = candidate.rank;
+            candidates.push(searchCandidate(group, intent));
         }
+        candidates.sort((a, b) => b.rank - a.rank);
         if (!candidates.length) {
             const fallback = titleSearchCandidate(intent);
             if (!fallback) { removeShortcut(); return; }
@@ -1090,7 +1169,8 @@
         const signature = JSON.stringify(options);
         if (signature !== shortcut.signature) {
             shortcut.signature = signature;
-            shortcut.close.setAttribute('aria-label', group.root ? 'Use inline buttons for this search' : 'Dismiss title search');
+            const label = group.root ? 'Use inline buttons for this search' : 'Dismiss title search';
+            if (shortcut.close.getAttribute('aria-label') !== label) shortcut.close.setAttribute('aria-label', label);
             picker.replaceChildren(...options.map(([key, label]) => new Option(label, key)));
             picker.hidden = options.length === 1;
             title.hidden = !picker.hidden;
@@ -1104,10 +1184,8 @@
             shortcut.owner = group.root;
             group.root?.setAttribute('data-promoted', '');
         }
-        const useQueryType = intent.type && group.types.length === 2;
         configureControl(root, group.reference, {
-            types: useQueryType ? [intent.type] : group.types, check: group.check,
-            reason: useQueryType ? 'Type in your Google search' : group.reason, heading: current.title
+            types: group.types, check: group.check, reason: group.reason, heading: current.title
         }, true);
     }
 
@@ -1182,7 +1260,11 @@
                 controlState.get(current)?.owner !== preferred.link) {
                 rememberControl(current, preferred.link, container, signature);
             }
-            if (isGoogle) routing.heading = textWithoutControls(preferred.link.querySelector(HEADING) || preferred.link.closest(HEADING));
+            if (isGoogle) {
+                const link = preferred.link;
+                const heading = link.querySelector(HEADING) || link.closest(HEADING);
+                routing.heading = textWithoutControls(heading || link).slice(0, 160);
+            }
             configureControl(current, preferred.reference, routing);
             googleOwners?.set(key, current);
         }
@@ -1226,7 +1308,13 @@
         } else {
             for (const root of roots) collectContainers(root, containers);
         }
-        if (isGoogle && roots.includes(document)) hintLinks = null;
+        if (isGoogle && googleHints === null && controls.size) {
+            for (const group of controls.values()) {
+                if (!group.needsHint || !group.root.isConnected) continue;
+                const container = controlState.get(group.root)?.container;
+                if (container) containers.add(container);
+            }
+        }
         if (!containers.size && controls.size === (shortcut ? 1 : 0)) {
             if (isGoogle) reconcileShortcut();
             return;
@@ -1316,9 +1404,10 @@
                     continue;
                 }
                 if (!isAnchorNode(target)) continue;
-                if (hintLinks && mutation.attributeName === 'href' && (target.matches(TITLE_HINTS)
-                    || /wikipedia\.org\/wiki\/|tv\.apple\.com\//.test(mutation.oldValue || ''))) {
-                    hintLinks = null;
+                if (googleHints && ((mutation.attributeName === 'href' && (target.matches(RESULT_LABELS)
+                    || /wikipedia\.org\/wiki\/|tv\.apple\.com\//.test(mutation.oldValue || '')))
+                    || (mutation.attributeName === 'aria-label' && target.matches(LINK_SELECTOR)))) {
+                    googleHints = null;
                     queueRoot(target);
                 }
                 const wasMedia = mutation.attributeName === 'href' && /imdb\.com\/title\/|themoviedb\.org\/|thetvdb\.com\//.test(mutation.oldValue || '');
@@ -1332,8 +1421,9 @@
                 continue;
             }
             const heading = target?.closest?.(HEADING);
-            if (hintLinks && mutation.type === 'childList' && changed.some(node => touchesSelector(node, TITLE_HINTS))) {
-                hintLinks = null;
+            if (googleHints && (hintSnippets.has(target) || (heading?.closest('a[href]') && !heading.closest(LINK_SELECTOR))
+                || changed.some(node => isElementNode(node) && touchesSelector(node, RESULT_HINTS)))) {
+                googleHints = null;
                 queueRoot(target);
             }
             const peer = target?.closest?.(PEERS);
@@ -1395,6 +1485,7 @@
     };
     const navigate = () => {
         invalidateProvider();
+        googleHints = null;
         peerIndexDirty = true;
         queueRoot(document);
     };

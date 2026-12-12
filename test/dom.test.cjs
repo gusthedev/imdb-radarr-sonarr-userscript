@@ -132,7 +132,7 @@ for (const url of ['https://www.google.com/search?q=film', 'https://www.themovie
     test(`page/tab restoration recovers missing controls on ${new URL(url).hostname}`, async t => {
         const h = setup(t, '<article><a href="https://themoviedb.org/movie/77-film"><h3>Film</h3></a></article>', url);
         await h.settle();
-        const selector = '.mdblist-link-wrap, #imdb-rs-page-control';
+        const selector = url.includes('google.com') ? '.mdblist-link-wrap' : '#imdb-rs-page-control';
         for (const event of ['pageshow', 'focus', 'visibilitychange']) {
             h.w.document.querySelector(selector).remove();
             await h.settle();
@@ -141,6 +141,7 @@ for (const url of ['https://www.google.com/search?q=film', 'https://www.themovie
             target.dispatchEvent(new h.w.Event(event));
             await h.settle();
             assert.equal(h.w.document.querySelectorAll(selector).length, 1);
+            if (url.includes('google.com')) assert.deepEqual(actions(shortcut(h.w.document)), ['Add to Radarr']);
         }
     });
 }
@@ -426,6 +427,7 @@ test('exact IMDb match beats a movie peer and a preferred service without replac
     });
     const article = h.w.document.querySelector('article');
     const wrapper = article.querySelector('.mdblist-link-wrap');
+    shortcut(h.w.document).querySelector('.search-title button').click();
     article.querySelector('button').focus();
     await h.settle();
     assert.deepEqual(actions(article), ['✓ In Sonarr']);
@@ -459,6 +461,7 @@ test('only the edited IMDb result is reprocessed and its existing service button
     const h = setup(t, Array.from({ length: 40 }, (_, i) => result('Title ' + i, 'tt' + i)).join(''), google);
     await h.settle();
     const doc = h.w.document;
+    shortcut(doc).querySelector('.search-title button').click();
     const a = doc.querySelector('a');
     const retained = doc.querySelector('.mdblist-btn');
     retained.focus();
@@ -534,7 +537,7 @@ test('options show the decision and actions, support switching and restore focus
     const proto = h.w.HTMLDialogElement.prototype;
     proto.showModal ??= function () { this.open = true; };
     proto.close ??= function () { this.open = false; this.dispatchEvent(new h.w.Event('close')); };
-    const more = d.querySelector('.imdb-rs-more');
+    const more = shortcut(d).querySelector('.imdb-rs-more');
     assert.deepEqual(reads, ['tv']);
     more.click();
     await h.settle();
@@ -553,7 +556,7 @@ test('options show the decision and actions, support switching and restore focus
     assert.equal(opened, 'https://radarr.example.com/add/new?term=imdb%3Att77');
     assert.equal(dialog.open, false);
     await closed;
-    assert.equal(d.activeElement, more);
+    assert.equal(shortcut(d).activeElement, more);
     assert.equal(d.getElementById('imdb-rs-details'), null);
 });
 
@@ -662,16 +665,16 @@ test('same-name Google releases have a working picker and year-specific queries 
     assert.match(opened, /tt19$/);
     h.w.history.pushState({}, '', '/search?q=nocturne+2026');
     await h.settle();
-    assert.equal(shortcut(d).querySelector('select').hidden, true);
+    assert.equal(shortcut(d).querySelector('select').options.length, 2);
     shortcut(d).querySelector('.mdblist-btn').click();
     assert.match(opened, /tt26$/);
     h.w.history.replaceState({}, '', '/search?q=weather');
     await h.settle();
-    assert.equal(shortcut(d), undefined);
-    assert.equal(d.querySelector('[data-promoted]'), null);
+    assert.equal(shortcut(d).querySelector('select').options.length, 2);
+    assert.equal(d.querySelectorAll('[data-promoted]').length, 1);
 });
 
-test('Google promotes a matching movie below unrelated results and drops the shortcut when removed', async t => {
+test('Google switches to the remaining result and removes the shortcut only after the last one leaves', async t => {
     const h = setup(t, result('Some other movie (Movie 2023)', 'tt21') + result('Arrival (2016) - IMDb', 'tt22'),
         'https://www.google.com/search?q=Arrival+2016+imdb', {
             readLibrary: async type => ({ state:'ready', rows: type === 'movie' ? [{ imdbId:'tt22', titleSlug:'arrival' }] : [] })
@@ -680,7 +683,13 @@ test('Google promotes a matching movie below unrelated results and drops the sho
     const d = h.w.document;
     assert.deepEqual(actions(shortcut(d)), ['✓ In Radarr']);
     assert.ok(d.querySelector('article:last-of-type [data-promoted]'));
+    const root = shortcut(d);
     d.querySelector('article:last-of-type').remove();
+    await h.settle();
+    assert.equal(shortcut(d), root);
+    assert.deepEqual(actions(root), ['Add to Radarr']);
+    assert.equal(root.querySelector('strong').textContent, 'Some other movie (2023)');
+    d.querySelector('article').remove();
     await h.settle();
     assert.equal(shortcut(d), undefined);
 });
@@ -694,14 +703,188 @@ test('Google TVDB movie titles can be promoted without looking up a slug or clai
     assert.equal(requests, 0);
 });
 
-test('unrelated queries, conflicting years, image search and off-Google pages stay inline', async t => {
-    for (const url of ['https://www.google.com/search?q=unrelated','https://www.google.com/search?q=arrival+2025',
-        'https://www.google.com/search?q=arrival&udm=2','https://example.com/search?q=arrival']) {
-        const h = setup(t, result('Arrival (2016)'), url);
-        await h.settle();
-        assert.equal(shortcut(h.w.document), undefined, url);
-        assert.equal(h.w.document.querySelector('[data-promoted]'), null);
+test('the heat melissa promotes the IMDb title even when the actor appears only in the snippet', async t => {
+    const h = setup(t, result('The Heat (2013)', 'tt2404463') + '<p>With Sandra Bullock and Melissa McCarthy.</p>'
+        + '<a href="https://en.wikipedia.org/wiki/The_Heat_(film)"><h3>The Heat (film)</h3></a>',
+        'https://www.google.com/search?q=the+heat+melissa');
+    await h.settle();
+    const d = h.w.document;
+    const root = shortcut(d);
+    assert.ok(root);
+    assert.equal(root.querySelector('strong').textContent, 'The Heat (2013)');
+    assert.deepEqual(actions(root), ['Add to Radarr']);
+    assert.deepEqual(actions(d), ['Radarr']);
+    let opened;
+    h.w.open = url => { opened = url; };
+    root.querySelector('.mdblist-btn').click();
+    assert.equal(opened, 'https://radarr.example.com/add/new?term=imdb%3Att2404463');
+    d.body.insertAdjacentHTML('afterbegin', result('Another Movie (2000)', 'tt1'));
+    await h.settle();
+    assert.equal(shortcut(d), root);
+    const picker = root.querySelector('select');
+    assert.equal(picker.selectedOptions[0].textContent, 'The Heat (2013)');
+    assert.equal(picker.options.length, 2);
+    picker.selectedIndex = 1;
+    picker.dispatchEvent(new h.w.Event('change'));
+    h.w.dispatchEvent(new h.w.Event('focus'));
+    await h.settle();
+    assert.equal(picker.selectedOptions[0].textContent, 'Another Movie (2000)');
+    assert.equal(d.querySelectorAll('[data-promoted]').length, 1);
+    assert.ok(d.querySelector('article:first-of-type [data-promoted]'));
+    root.querySelector('.mdblist-btn').click();
+    assert.match(opened, /tt1$/);
+});
+
+test('an exact IMDb rating label helps only that ID and an exact library record overrides it', async t => {
+    let complete;
+    const h = setup(t, result('The Heat (2013)', 'tt2404463') + result('The Heat (2000)', 'tt2')
+        + '<a href="https://imdb.com/title/tt2404463/" aria-label="The Heat (film) scored 6.6 out of 10 on IMDb.">6.6</a>',
+        'https://www.google.com/search?q=the+heat+melissa',
+        { readLibrary: type => type === 'tv' ? new Promise(resolve => { complete = resolve; }) : { state: 'ready', rows: [] } });
+    await h.settle();
+    const root = shortcut(h.w.document);
+    assert.deepEqual(actions(root), ['Add to Radarr']);
+    assert.deepEqual(actions(h.w.document.querySelector('article:last-of-type')), ['Radarr', 'Sonarr']);
+    complete({ state: 'ready', rows: [{ imdbId: 'tt2404463', titleSlug: 'example' }] });
+    await h.settle();
+    assert.deepEqual(actions(root), ['✓ In Sonarr']);
+});
+
+const evidence = (host, heading, summary = '') =>
+    '<article><a href="https://' + host + '/review"><h3>' + heading + '</h3></a><p>' + summary + '</p></article>';
+
+for (const [first, second, expected] of [
+    ['The Heat - movie review', 'A comedy film.', 'Radarr'],
+    ['The Heat - Season 1', 'Catch up on episodes.', 'Sonarr']
+]) test('two independent results for the same title narrow to ' + expected + ' without extra lookups', async t => {
+    const reads = [];
+    const h = setup(t, result('The Heat (2013)') + evidence('a.example', first)
+        + evidence('www.a.example', first) + evidence('wrong.example', 'The Heat (1995)', second)
+        + evidence('irrelevant.example', 'The Other Film', 'Films, films, films, episodes and seasons.'),
+        'https://www.google.com/search?q=the+heat+melissa', {
+            readLibrary: async type => { reads.push(type); return { state: 'ready', rows: [] }; }
+        });
+    await h.settle();
+    const d = h.w.document;
+    const root = shortcut(d);
+    assert.deepEqual(actions(root), ['Add to Radarr', 'Add to Sonarr']);
+    d.body.insertAdjacentHTML('beforeend', evidence('b.example', 'The Heat (2013)', second));
+    await h.settle();
+    assert.deepEqual(actions(root), ['Add to ' + expected]);
+    assert.deepEqual(actions(d), [expected]);
+    assert.deepEqual(reads, ['movie', 'tv']);
+    d.querySelector('article:last-of-type').remove();
+    await h.settle();
+    assert.deepEqual(actions(root), ['Add to Radarr', 'Add to Sonarr']);
+});
+
+test('conflicting hints keep both services and unrelated updates never rescan results', async t => {
+    const h = setup(t, result('The Heat (2013)') + evidence('a.example', 'The Heat - Movie')
+        + evidence('b.example', 'The Heat - Film') + evidence('c.example', 'The Heat - Season 2')
+        + '<div id="clock">0</div>', 'https://www.google.com/search?q=the+heat+melissa');
+    await h.settle();
+    const d = h.w.document;
+    assert.deepEqual(actions(shortcut(d)), ['Add to Radarr', 'Add to Sonarr']);
+    const before = h.scans();
+    for (let i = 0; i < 100; i++) d.getElementById('clock').textContent = 'movie ' + i;
+    await h.settle();
+    assert.equal(h.scans(), before);
+    assert.deepEqual(h.timers, []);
+});
+
+test('one capped Google evidence scan is shared across ambiguous results, focus and library updates', async t => {
+    const h = setup(t, '', 'https://www.google.com/search?q=the+heat+melissa');
+    await h.settle();
+    const d = h.w.document;
+    const query = d.querySelectorAll.bind(d);
+    let hintScans = 0, excerpts = 0;
+    d.querySelectorAll = selector => {
+        if (selector.includes('wikipedia.org/wiki/')) hintScans++;
+        return query(selector);
+    };
+    d.body.innerHTML = Array.from({ length: 200 }, (_, i) => evidence(i + '.example', 'The Heat', 'Movie review')).join('')
+        + Array.from({ length: 10 }, (_, i) => result('Example ' + i, 'tt' + i)).join('');
+    for (const p of d.querySelectorAll('p')) {
+        Object.defineProperty(p, 'textContent', { get() { excerpts++; return 'Movie review'; } });
     }
+    await h.settle();
+    h.w.dispatchEvent(new h.w.Event('focus'));
+    h.w[Symbol.for('shared.imdb.radarr.sonarr.instance')].refreshLibraryStatus();
+    await h.settle();
+    assert.equal(hintScans, 1);
+    assert.equal(excerpts, 40);
+    assert.equal(shortcut(d).querySelector('select').options.length, 10);
+});
+
+test('a clear series needs no extra evidence scan and late snippets update ambiguous titles', async t => {
+    const h = setup(t, '', 'https://www.google.com/search?q=example');
+    const d = h.w.document;
+    const query = d.querySelectorAll.bind(d);
+    let scans = 0;
+    d.querySelectorAll = selector => {
+        if (selector.includes('wikipedia.org/wiki/')) scans++;
+        return query(selector);
+    };
+    d.body.innerHTML = '<article><a href="https://imdb.com/title/tt1/"><h3>Example</h3></a><span>2 seasons</span></article>';
+    await h.settle();
+    assert.deepEqual(actions(shortcut(d)), ['Add to Sonarr']);
+    assert.equal(scans, 0);
+    d.body.innerHTML = result('Example') + evidence('a.example', 'Example', 'Watch every episode')
+        + evidence('b.example', 'Example', '');
+    await h.settle();
+    assert.deepEqual(actions(shortcut(d)), ['Add to Radarr', 'Add to Sonarr']);
+    d.querySelector('article:last-of-type p').textContent = 'Season 1';
+    await h.settle();
+    assert.deepEqual(actions(shortcut(d)), ['Add to Sonarr']);
+});
+
+test('Google inline controls always supply a shortcut, regardless of search words, years or search mode', async t => {
+    for (const query of ['unrelated', 'arrival+2025', 'arrival&udm=2', 'movie', 'site%3Aimdb.com', '']) {
+        const h = setup(t, result('Arrival (2016)'), 'https://www.google.com/search?q=' + query);
+        await h.settle();
+        assert.ok(shortcut(h.w.document), query);
+        assert.equal(h.w.document.querySelectorAll('[data-promoted]').length, 1);
+    }
+    for (const url of ['https://example.com/search?q=arrival', 'https://mail.google.com/mail/']) {
+        const other = setup(t, result('Arrival (2016)'), url);
+        await other.settle();
+        assert.equal(shortcut(other.w.document), undefined);
+        assert.equal(other.w.document.querySelector('[data-promoted]'), null);
+    }
+});
+
+test('an IMDb citation without a title gets a provider label until Google supplies a real heading', async t => {
+    const h = setup(t, '<section><h3>AI Overview</h3><a href="https://imdb.com/title/tt123/">IMDb</a></section>', google);
+    await h.settle();
+    const d = h.w.document;
+    const root = shortcut(d);
+    assert.equal(root.querySelector('strong').textContent, 'IMDb · tt123');
+    d.body.insertAdjacentHTML('beforeend', result('Arrival (2016)', 'tt123'));
+    await h.settle();
+    assert.equal(shortcut(d), root);
+    assert.equal(root.querySelector('strong').textContent, 'Arrival (2016)');
+    assert.equal(d.querySelectorAll('[data-promoted]').length, 1);
+});
+
+test('late TMDB and TVDB controls both reach the picker even with an unrelated search', async t => {
+    const h = setup(t, '', 'https://www.google.com/search?q=cast');
+    await h.settle();
+    const d = h.w.document;
+    assert.equal(shortcut(d), undefined);
+    d.body.insertAdjacentHTML('beforeend', '<article><a href="https://themoviedb.org/movie/77"><h3>Movie A</h3></a></article>'
+        + '<article><a href="https://thetvdb.com/series/123"><h3>Series B</h3></a></article>');
+    await h.settle();
+    const root = shortcut(d);
+    const picker = root.querySelector('select');
+    assert.deepEqual(actions(root), ['Add to Radarr']);
+    assert.equal(picker.options.length, 2);
+    picker.selectedIndex = 1;
+    picker.dispatchEvent(new h.w.Event('change'));
+    assert.deepEqual(actions(root), ['Add to Sonarr']);
+    let opened;
+    h.w.open = url => { opened = url; };
+    root.querySelector('.mdblist-btn').click();
+    assert.equal(opened, 'https://sonarr.example.com/add/new?term=tvdb%3A123');
 });
 
 test('an explicit Google movie query can narrow ambiguous IMDb results until a library ID proves otherwise', async t => {
@@ -711,9 +894,11 @@ test('an explicit Google movie query can narrow ambiguous IMDb results until a l
     await h.settle();
     const root = shortcut(h.w.document);
     assert.deepEqual(actions(root), ['Add to Radarr']);
+    assert.deepEqual(actions(h.w.document), ['Radarr']);
     complete({ state:'ready', rows:[{ imdbId:'tt77', titleSlug:'series' }] });
     await h.settle();
-    assert.equal(shortcut(h.w.document), undefined);
+    assert.equal(shortcut(h.w.document), root);
+    assert.deepEqual(actions(root), ['✓ In Sonarr']);
     assert.deepEqual(actions(h.w.document), ['✓ In Sonarr']);
 });
 
@@ -738,8 +923,8 @@ test('Google matches reordered title and performer words against a single comple
     for (const q of ['god+forbid+gian', 'god+forbid+gianmarco+2022', 'god+forbid+gianmarco+trailer', 'god+god+gianmarco']) {
         h.w.history.replaceState({}, '', '/search?q=' + q);
         await h.settle();
-        assert.equal(shortcut(d), undefined, q);
-        assert.equal(d.querySelector('[data-promoted]'), null);
+        assert.equal(shortcut(d).querySelector('select').options.length, 2, q);
+        assert.equal(d.querySelectorAll('[data-promoted]').length, 1);
     }
 });
 
