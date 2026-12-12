@@ -19,10 +19,11 @@ The loader runs a validated last-known-good cached core immediately, checks this
 
 ## Using the controls
 
-Core 5.8.0 works with existing loaders. Select **Check for shared-core updates now** and reload a result or title page. The script opens a search or an existing title in your app. You still confirm any addition there.
+Core 5.8.4 works with existing loaders. Select **Check for shared-core updates now** and reload a result or title page. The script opens a search or an existing title in your app. You still confirm any addition there.
 
 - A film icon opens Radarr and a TV icon opens Sonarr. A green check means the exact ID matched your library. The options button **…** shows the title, provider ID, reason for the choice, library status and current core version. On an IMDb result you can choose the other service there.
-- On IMDb, TMDB and TVDB, one control appears near the top of the title page. On Google, a matching result moves to a fixed shortcut in the upper right. Use the dropdown to switch between same-name releases or **×** to return to inline buttons for this search. Unrelated results stay inline. The buttons support keyboard focus, dark mode and larger touch targets.
+- On IMDb, TMDB and TVDB, one control appears near the top of the title page. On Google, any inline title button triggers a shortcut in the upper right. Search terms rank the choices, so adding an actor’s name still works. Use the dropdown to switch titles or **×** to restore all inline buttons for this search. Only the selected button moves to the top.
+- For ambiguous IMDb results, Google title labels and matching Wikipedia or Apple TV links can identify the type. Two different sites can also confirm a movie or series when their results match the same title and have no conflicting year. The script checks up to 40 result labels and short excerpts, caches the evidence and makes no extra network requests for classification. When the evidence is inconclusive, both services remain available by default. The **…** menu always offers both for an IMDb search result.
 - If Google omits the provider result, an explicit TV or movie search can still show **Search Sonarr** or **Search Radarr** when a Wikipedia or Apple TV link confirms the same title and type. This shortcut searches by name. A green check requires an exact library ID.
 - If you use the loader based on version 1.6.0 or later, **… → Check for updates** works directly on the page, including when the userscript menu is hard to reach. Reload after the update. **Refresh status** requests fresh data for exact IDs.
 
