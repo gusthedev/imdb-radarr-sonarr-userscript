@@ -648,6 +648,41 @@ test('a Google series shortcut shares the lookup, shows the exact hit and restor
     assert.deepEqual(actions(d), ['✓ In Sonarr']);
 });
 
+for (const manual of [false, true]) {
+    test(`Google keeps the focused shortcut during result replacement and a library ${manual ? 'refresh' : 'reply'}`, async t => {
+        const card = result('Nocturne (TV Series 2026)', 'tt26');
+        const reads = [];
+        const h = setup(t, card, 'https://www.google.com/search?q=nocturne', {
+            readLibrary: () => new Promise(resolve => reads.push(resolve))
+        });
+        await h.settle();
+        const d = h.w.document;
+        const button = shortcut(d).querySelector('.mdblist-btn');
+        button.focus();
+        d.querySelector('article').outerHTML = card;
+        if (manual) {
+            // Refresh before the observer sees the replacement.
+            h.w[Symbol.for('shared.imdb.radarr.sonarr.instance')].refreshLibraryStatus();
+        }
+        // Let promises and observers finish while the render frame is still pending.
+        await new Promise(setImmediate);
+        assert.equal(h.frames.length, 1);
+        assert.equal(reads.length, manual ? 2 : 1);
+        reads.at(-1)({ state: 'ready', rows: [{ imdbId: 'tt26', titleSlug: 'nocturne' }] });
+        await new Promise(setImmediate);
+        assert.ok(button.isConnected);
+        assert.equal(h.frames.length, 1);
+        await h.settle();
+        assert.equal(shortcut(d).activeElement, button);
+        assert.deepEqual(actions(shortcut(d)), ['✓ In Sonarr']);
+        assert.equal(d.querySelectorAll('article [data-promoted]').length, 1);
+        assert.equal(reads.length, manual ? 2 : 1);
+        d.querySelector('article').remove();
+        await h.settle();
+        assert.equal(shortcut(d), undefined);
+    });
+}
+
 test('same-name Google releases have a working picker and year-specific queries follow navigation', async t => {
     const h = setup(t, result('Nocturne (TV Series 2026– )', 'tt26') + result('Nocturne (TV Series 2019)', 'tt19'),
         'https://www.google.com/search?q=nocturne');
