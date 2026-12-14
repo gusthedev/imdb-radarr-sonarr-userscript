@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Shared Core)
 // @namespace    shared.imdb.radarr.sonarr
-// @version      5.8.4
+// @version      5.8.5
 // @description  Adds Radarr and Sonarr controls for canonical IMDb, TMDB, and TVDB titles using loader-provided endpoints.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -18,7 +18,7 @@
 (function () {
     'use strict';
 
-    const CORE_VERSION = '5.8.4';
+    const CORE_VERSION = '5.8.5';
     const INSTANCE_KEY = Symbol.for('shared.imdb.radarr.sonarr.instance');
     if (globalThis[INSTANCE_KEY]) return;
 
@@ -731,7 +731,7 @@
             if (!exactId(group.reference)) continue;
             for (const type of servicesToCheck(group)) types.add(type);
         }
-        if (force) reconcileShortcut();
+        if (force) reconcileLibraryShortcut();
         if (typeof loaderConfig.readLibrary !== 'function') return;
         for (const type of types) {
             if (libraryInFlight.has(type)) continue;
@@ -759,7 +759,7 @@
                     } else if (servicesToCheck(group).includes(type)
                         || (group.reference.source === 'imdb' && match(group.reference, type))) renderControl(group);
                 }
-                reconcileShortcut();
+                reconcileLibraryShortcut();
             });
         }
     }
@@ -1128,6 +1128,13 @@
         bar.append(title, picker, close);
         root.before(bar);
         return { host, root, picker, title, close, query };
+    }
+
+    function reconcileLibraryShortcut() {
+        // Google can replace a result before the observer runs. Let the DOM
+        // batch decide whether to transfer the shortcut or remove it.
+        if (shortcut?.owner && !shortcut.owner.isConnected) return;
+        reconcileShortcut();
     }
 
     function reconcileShortcut() {
