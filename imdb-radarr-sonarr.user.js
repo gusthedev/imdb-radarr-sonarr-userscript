@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Shared Core)
 // @namespace    shared.imdb.radarr.sonarr
-// @version      5.8.5
+// @version      5.8.6
 // @description  Adds Radarr and Sonarr controls for canonical IMDb, TMDB, and TVDB titles using loader-provided endpoints.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -18,7 +18,7 @@
 (function () {
     'use strict';
 
-    const CORE_VERSION = '5.8.5';
+    const CORE_VERSION = '5.8.6';
     const INSTANCE_KEY = Symbol.for('shared.imdb.radarr.sonarr.instance');
     if (globalThis[INSTANCE_KEY]) return;
 
@@ -1017,8 +1017,13 @@
             const slug = page[2].replace(/-/g, ' ');
             const heading = textWithoutControls(link.querySelector(HEADING) || link)
                 .replace(/^watch\s+/i, '').replace(/\s*[-–—|]\s*apple tv\+?$/i, '');
-            const title = normalizeComparableTitle(heading) === normalizeComparableTitle(slug) ? heading : slug;
-            return { title, type: page[1].toLowerCase() === 'show' ? 'tv' : 'movie' };
+            const dated = heading.match(/^(.+?)\s+\(((?:19|20)\d{2})\)$/);
+            const type = page[1].toLowerCase() === 'show' ? 'tv' : 'movie';
+            const name = normalizeComparableTitle(slug);
+            if (dated && normalizeComparableTitle(dated[1]) === name) {
+                return { title: dated[1], year: dated[2], type };
+            }
+            return { title: normalizeComparableTitle(heading) === name ? heading : slug, type };
         }
         return null;
     }
@@ -1083,18 +1088,24 @@
         for (const type of services) {
             if (votes[type].size >= 2) return { type, reason: 'Multiple results agree on the title type' };
         }
-        if (intent.type && (intent.words === name || (year && intent.words === name + ' ' + year))) {
+        if (intent.type && matchesSearchTitle(intent.words, name, year)) {
             return { type: intent.type, reason: 'Type in your Google search' };
         }
         return null;
     }
 
+    function matchesSearchTitle(words, name, year) {
+        // Only a separately confirmed year can qualify the full title. Keep
+        // numbers in names like 1917 or Blade Runner 2049 intact.
+        return words === name || Boolean(year && (words === name + ' ' + year || words === year + ' ' + name));
+    }
+
     function titleSearchCandidate({ type, words, general }) {
         if (!general || !type || !words) return null;
-        const hint = resultHints().find(h => h.title && h.type === type && h.name === words);
+        const hint = resultHints().find(h => h.title && h.type === type && matchesSearchTitle(words, h.name, h.year));
         if (!hint) return null;
-        const title = hint.title;
-        const reference = { source: 'search', id: title, type, term: title };
+        const title = words === hint.name ? hint.title : `${hint.title} (${hint.year})`;
+        const reference = { source: 'search', id: hint.title, type, term: hint.title };
         return { title, group: { reference, types: [type], check: [], reason: 'Title and type match your Google search' } };
     }
 
