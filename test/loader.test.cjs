@@ -302,7 +302,7 @@ test('library requests are read-only, coalesced, sanitized, and cached across pa
     const next = runLoader({ storageValues: Object.fromEntries(harness.storage) });
     const cached = await next.context.IMDB_RS_CONFIG.readLibrary('movie');
     assert.equal(cached.state, 'ready');
-    assert.equal(cached.at, harness.storage.get('imdbRs.library.movie.cache.v1').at);
+    assert.equal(cached.at, harness.storage.get('imdbRs.library.movie.cache.v2').at);
     assert.equal(next.requests.length, 0);
 });
 
@@ -317,7 +317,7 @@ test('offline and login HTML responses are unknown, never an empty library', asy
 });
 
 test('manual refresh replaces pending loader reads and prevents stale cache writes', async () => {
-    const cacheKey = 'imdbRs.library.movie.cache.v1';
+    const cacheKey = 'imdbRs.library.movie.cache.v2';
     const h = runLoader({ storageValues: { [STORAGE.source]: core('8.0.0'), [STORAGE.lastAttempt]: Date.now(),
         'imdbRs.library.movie.url': 'https://radarr.example.com', 'imdbRs.library.movie.key': 'local-test-key' } });
     const read = () => h.context.IMDB_RS_CONFIG.readLibrary('movie');
@@ -333,6 +333,170 @@ test('manual refresh replaces pending loader reads and prevents stale cache writ
     h.requests[1].onload({ status: 200, responseText: '[{"id":2}]' });
     await fresh;
     assert.equal(h.storage.get(cacheKey).rows[0].id, 2);
+});
+
+function libraryTabs(type = 'movie') {
+    const prefix = 'imdbRs.library.' + type;
+    const url = type === 'movie' ? profile.radarrBaseUrl : profile.sonarrBaseUrl;
+    const storage = new Map(Object.entries({
+        [STORAGE.source]: core('8.0.0'), [STORAGE.lastAttempt]: Date.now(),
+        [prefix + '.url']: url, [prefix + '.key']: 'old-key'
+    }));
+    const tab = () => runLoader({ storage });
+    const other = tab();
+    const configure = (address, key = '') => {
+        const answers = address ? [address, key] : [''];
+        if (type === 'movie') answers.push('');
+        else answers.unshift('');
+        other.context.window.prompt = () => answers.shift();
+        other.menus.get('Configure library status')();
+    };
+    const read = page => page.context.IMDB_RS_CONFIG.readLibrary(type);
+    const reply = (request, id) => request.onload({ status: 200, responseText: JSON.stringify([{ id }]) });
+    return { url, storage, tab, other, configure, read, reply, cacheKey: prefix + '.cache.v2' };
+}
+
+for (const type of ['movie', 'tv']) {
+    test(type + ': disabling status in another tab blocks old reads and late cache writes', async () => {
+        const { tab, read, configure, storage, cacheKey, reply } = libraryTabs(type);
+        const page = tab();
+        const pending = read(page);
+        configure('');
+        reply(page.requests[0], 1);
+        assert.equal(storage.has(cacheKey), false);
+        assert.notEqual((await pending).state, 'ready');
+        const disabled = read(page);
+        assert.equal(page.requests.length, 1);
+        assert.equal((await disabled).state, 'unconfigured');
+    });
+
+    test(type + ': rotating a key in another tab detaches pending work even at the same URL', async () => {
+        const { url, storage, tab, configure, read, reply, cacheKey } = libraryTabs(type);
+        const page = tab();
+        const pending = read(page);
+        configure(url, 'fresh-key');
+        const fresh = read(page);
+        assert.notEqual(fresh, pending);
+        assert.equal(page.requests[1].headers['X-Api-Key'], 'fresh-key');
+        reply(page.requests[1], 2);
+        await fresh;
+        reply(page.requests[0], 1);
+        assert.notEqual((await pending).state, 'ready');
+        assert.equal(storage.get(cacheKey).rows[0].id, 2);
+        assert.doesNotMatch(JSON.stringify(storage.get(cacheKey)), /fresh-key|old-key/);
+        assert.equal((await read(tab())).rows[0].id, 2);
+    });
+
+    test(type + ': a remote refresh invalidates a late reply with unchanged credentials', async () => {
+        const { tab, other, storage, read, reply, cacheKey } = libraryTabs(type);
+        const page = tab();
+        const pending = read(page);
+        other.menus.get('Refresh library status')();
+        reply(page.requests[0], 1);
+        await pending;
+        assert.equal(storage.has(cacheKey), false);
+        const fresh = read(other);
+        assert.equal(other.requests.length, 1);
+        reply(other.requests[0], 2);
+        assert.equal((await fresh).rows[0].id, 2);
+    });
+}
+
+test('an old tab honors a new address and key after failure and cannot restore the old key', async () => {
+    const { tab, configure, read, reply, storage } = libraryTabs();
+    const page = tab();
+    const failed = read(page);
+    page.requests[0].ontimeout();
+    await failed;
+    configure('https://new.invalid', 'fresh-key');
+    const fresh = read(page);
+    assert.equal(page.requests.length, 2);
+    assert.equal(page.requests[1].url, 'https://new.invalid/api/v3/movie');
+    assert.equal(page.requests[1].headers['X-Api-Key'], 'fresh-key');
+    reply(page.requests[1], 2);
+    await fresh;
+    const defaults = [];
+    const answers = ['https://new.invalid', '', ''];
+    page.context.window.prompt = (_, value) => { defaults.push(value); return answers.shift(); };
+    page.menus.get('Configure library status')();
+    assert.equal(defaults[0], 'https://new.invalid');
+    assert.equal(storage.get('imdbRs.library.movie.key'), 'fresh-key');
+});
+
+test('an outdated settings dialog cannot undo another tab’s key rotation', () => {
+    const { url, storage, tab, configure } = libraryTabs();
+    const page = tab();
+    const answers = [url, 'stale-key', ''];
+    page.context.window.prompt = () => {
+        if (answers.length === 1) configure(url, 'new-key');
+        return answers.shift();
+    };
+    page.menus.get('Configure library status')();
+    assert.equal(storage.get('imdbRs.library.movie.key'), 'new-key');
+    assert.match(page.alerts.at(-1), /another tab.*Nothing saved/);
+});
+
+test('a newer refresh cannot inherit a delayed failure or be detached by the old cleanup', async () => {
+    const { read, tab, reply, other } = libraryTabs();
+    const page = tab();
+    const old = read(page);
+    other.menus.get('Refresh library status')();
+    const fresh = read(page);
+    assert.notEqual(old, fresh);
+    page.requests[0].onerror();
+    await old;
+    assert.equal(read(page), fresh);
+    reply(page.requests[1], 2);
+    assert.equal((await fresh).rows[0].id, 2);
+});
+
+test('returning to the same settings does not revive work from before a disable and re-enable', async () => {
+    const { tab, url, configure, read, reply, storage, cacheKey } = libraryTabs();
+    const page = tab();
+    const pending = read(page);
+    configure('');
+    configure(url, 'old-key');
+    reply(page.requests[0], 1);
+    assert.notEqual((await pending).state, 'ready');
+    assert.equal(storage.has(cacheKey), false);
+    const before = read(page);
+    reply(page.requests[1], 2);
+    await before;
+    const prior = storage.get(cacheKey);
+    configure(url, 'new-key');
+    storage.set(cacheKey, prior);
+    const next = tab();
+    const after = read(next);
+    assert.equal(next.requests.length, 1, 'a late stale cache entry must be ignored');
+    reply(next.requests[0], 3);
+    assert.equal((await after).rows[0].id, 3);
+});
+
+test('a tab still running the old loader cannot overwrite the updated cache', async () => {
+    const { tab, read, reply, storage, url } = libraryTabs();
+    const page = tab();
+    const fresh = read(page);
+    reply(page.requests[0], 2);
+    await fresh;
+    storage.set('imdbRs.library.movie.cache.v1', { baseUrl: url, at: Date.now(), rows: [{ id: 1 }] });
+    const next = tab();
+    assert.equal((await read(next)).rows[0].id, 2);
+    assert.equal(next.requests.length, 0);
+    next.menus.get('Refresh library status')();
+    assert.equal(storage.has('imdbRs.library.movie.cache.v1'), false);
+});
+
+test('a page without library lookups registers no extra listeners and reads no keys', async () => {
+    const storage = new Map([[STORAGE.source, core('8.0.0')], [STORAGE.lastAttempt, Date.now()]]);
+    const reads = [];
+    storage.get = key => { reads.push(key); return Map.prototype.get.call(storage, key); };
+    const h = runLoader({ storage });
+    assert.equal(reads.some(key => key.startsWith('imdbRs.library.')), false);
+    const watched = [];
+    h.context.GM_addValueChangeListener = key => watched.push(key);
+    await h.context.IMDB_RS_CONFIG.readLibrary('movie');
+    await h.context.IMDB_RS_CONFIG.readLibrary('tv');
+    assert.deepEqual(watched, ['imdbRs.library.movie.revision', 'imdbRs.library.tv.revision']);
 });
 
 function beginUpdate(page) {
