@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Smart + Global)
 // @namespace    http://tampermonkey.net/
-// @version      5.8.3
+// @version      5.8.4
 // @updateURL    https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @description  Loads the shared IMDb/TMDB/TVDB-to-Radarr/Sonarr script with private local configuration.
@@ -15,6 +15,8 @@
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
+// @grant        GM_setValues
+// @grant        GM_addValueChangeListener
 // @grant        GM_getValue
 // @grant        GM_deleteValue
 // @grant        GM_registerMenuCommand
@@ -90,33 +92,51 @@
 
     const AMBIGUOUS_BEHAVIOR_KEY = 'imdbRsLoader.ambiguousBehavior.v1';
     const storedAmbiguousBehavior = GM_getValue(AMBIGUOUS_BEHAVIOR_KEY, 'both');
-    // Approve only the selected API hosts in Tampermonkey.
-    const LIBRARY_CONNECTIONS = {
-        movie: { baseUrl: GM_getValue('imdbRs.library.movie.url', ''), apiKey: GM_getValue('imdbRs.library.movie.key', '') },
-        tv: { baseUrl: GM_getValue('imdbRs.library.tv.url', ''), apiKey: GM_getValue('imdbRs.library.tv.key', '') }
-    };
-    const libraryRequests = new Map();
-    const libraryFailures = new Map();
-    let libraryGeneration = 0;
+    const libraryTypes = ['movie', 'tv'];
+    const libraryStates = new Map();
+    let watchingLibrary = false;
+    // Tabs still running 5.8.3 can write unversioned cache entries until reloaded.
+    const libraryCacheKey = type => `imdbRs.library.${type}.cache.v2`;
     const LIBRARY_TTL = 5 * 60 * 1000;
 
+    function libraryConnection(type) {
+        const prefix = `imdbRs.library.${type}`;
+        return {
+            baseUrl: GM_getValue(prefix + '.url', ''),
+            apiKey: GM_getValue(prefix + '.key', ''),
+            revision: GM_getValue(prefix + '.revision', '')
+        };
+    }
+
+    function isCurrent(type, state, current = libraryConnection(type)) {
+        return state.revision === current.revision && state.baseUrl === current.baseUrl && state.apiKey === current.apiKey;
+    }
+
     function readLibrary(type) {
-        const connection = LIBRARY_CONNECTIONS[type];
-        if (!connection?.baseUrl || !connection.apiKey) return Promise.resolve({ state: 'unconfigured' });
-        if (libraryRequests.has(type)) return libraryRequests.get(type);
-        const cacheKey = `imdbRs.library.${type}.cache.v1`;
+        if (!libraryTypes.includes(type)) return Promise.resolve({ state: 'unconfigured' });
+        if (!watchingLibrary) watchLibrary();
+        const stored = libraryConnection(type);
+        let connection = libraryStates.get(type);
+        if (!connection || !isCurrent(type, connection, stored)) {
+            connection = stored;
+            libraryStates.set(type, connection);
+        }
+        if (!connection.baseUrl || !connection.apiKey) return Promise.resolve({ state: 'unconfigured' });
+        if (connection.request) return connection.request;
+        const cacheKey = libraryCacheKey(type);
         const cached = GM_getValue(cacheKey, null);
-        if (cached?.baseUrl === connection.baseUrl && Array.isArray(cached.rows)
+        if (cached?.revision === connection.revision && cached.baseUrl === connection.baseUrl && Array.isArray(cached.rows)
             && Date.now() - cached.at >= 0 && Date.now() - cached.at < LIBRARY_TTL) {
             return Promise.resolve({ state: 'ready', rows: cached.rows, at: cached.at });
         }
-        if (Date.now() - (libraryFailures.get(type) || 0) < 60_000) {
+        if (Date.now() - (connection.failedAt || 0) < 60_000) {
             return Promise.resolve({ state: 'unavailable' });
         }
-        const generation = libraryGeneration;
+        // Check shared storage even if this tab has not regained focus yet.
+        const current = () => libraryStates.get(type) === connection && isCurrent(type, connection);
         const request = new Promise(resolve => {
             const fail = () => {
-                if (generation === libraryGeneration) libraryFailures.set(type, Date.now());
+                if (current()) connection.failedAt = Date.now();
                 resolve({ state: 'unavailable' });
             };
             try {
@@ -128,6 +148,7 @@
                     headers: { 'X-Api-Key': connection.apiKey, Accept: 'application/json' },
                     onload(response) {
                         try {
+                            if (!current()) { resolve({ state: 'unavailable' }); return; }
                             if (response.status !== 200) { fail(); return; }
                             const data = JSON.parse(response.responseText);
                             if (!Array.isArray(data) || data.some(item => !item || !Number.isInteger(item.id) || item.id <= 0)) { fail(); return; }
@@ -138,10 +159,10 @@
                                 monitored: item.monitored === true,
                                 hasFile: type === 'movie' ? item.hasFile === true : (item.statistics?.episodeFileCount || 0) > 0
                             }));
-                            if (generation === libraryGeneration) {
-                                GM_setValue(cacheKey, { baseUrl: connection.baseUrl, at: Date.now(), rows });
-                                libraryFailures.delete(type);
-                            }
+                            if (!current()) { resolve({ state: 'unavailable' }); return; }
+                            const { baseUrl, revision } = connection;
+                            GM_setValue(cacheKey, { baseUrl, revision, at: Date.now(), rows });
+                            connection.failedAt = 0;
                             resolve({ state: 'ready', rows });
                         } catch { fail(); }
                     },
@@ -149,10 +170,8 @@
                 });
             } catch { fail(); }
         });
-        libraryRequests.set(type, request);
-        request.then(() => {
-            if (generation === libraryGeneration) libraryRequests.delete(type);
-        });
+        connection.request = request;
+        request.then(() => { delete connection.request; });
         return request;
     }
 
@@ -445,10 +464,60 @@
         notifyManual(`Ambiguous IMDb results will use ${next}. Reload the page to apply it.`);
     });
 
+    // Only tabs that have displayed library status need to reconcile on return.
+    function syncLibraryStatus() {
+        let changed = false;
+        for (const [type, state] of libraryStates) {
+            if (isCurrent(type, state)) continue;
+            libraryStates.delete(type);
+            changed = true;
+        }
+        if (changed) globalThis[INSTANCE_KEY]?.refreshLibraryStatus?.();
+    }
+    // Install listeners only on pages that actually check a library.
+    function watchLibrary() {
+        watchingLibrary = true;
+        window.addEventListener?.('focus', syncLibraryStatus);
+        window.addEventListener?.('pageshow', syncLibraryStatus);
+        window.document?.addEventListener('visibilitychange', () => {
+            if (!window.document.hidden) syncLibraryStatus();
+        });
+        if (typeof GM_addValueChangeListener !== 'function') return;
+        for (const type of libraryTypes) {
+            GM_addValueChangeListener(`imdbRs.library.${type}.revision`, (_key, _old, _next, remote) => {
+                if (remote && !window.document?.hidden) syncLibraryStatus();
+            });
+        }
+    }
+
+    function invalidateLibrary(types, settings = {}) {
+        // A distinct token also covers same-URL key rotations and back-to-back refreshes.
+        for (const type of types) {
+            settings[`imdbRs.library.${type}.revision`] = Date.now() + '-' + Math.random();
+        }
+        if (typeof GM_setValues === 'function') {
+            GM_setValues(settings);
+        } else {
+            // Earlier managers lack batch writes. Clear the key before changing its host.
+            for (const type of types) {
+                const prefix = `imdbRs.library.${type}`;
+                if (Object.hasOwn(settings, prefix + '.url')) GM_setValue(prefix + '.key', '');
+            }
+            for (const [key, value] of Object.entries(settings)) GM_setValue(key, value);
+        }
+        for (const type of types) {
+            GM_deleteValue(libraryCacheKey(type));
+            GM_deleteValue(`imdbRs.library.${type}.cache.v1`);
+        }
+        syncLibraryStatus();
+    }
+
     function configureLibrary() {
-        const pending = [];
+        const original = new Map(libraryTypes.map(type => [type, libraryConnection(type)]));
+        const changed = [];
+        const settings = {};
         for (const [type, name] of [['movie', 'Radarr'], ['tv', 'Sonarr']]) {
-            const current = LIBRARY_CONNECTIONS[type];
+            const current = original.get(type);
             const defaultUrl = current.baseUrl || globalThis.IMDB_RS_CONFIG[type === 'movie' ? 'radarrBaseUrl' : 'sonarrBaseUrl'];
             const input = window.prompt(`${name} API base URL (blank disables status):`, defaultUrl);
             if (input === null) return;
@@ -461,25 +530,22 @@
             if (key === null) return;
             const apiKey = key.trim() || keep || '';
             if (url && !apiKey) { notifyManual(`Enter a key for the new ${name} address. Nothing saved.`); return; }
-            if (url !== current.baseUrl || apiKey !== current.apiKey) pending.push({ type, url, apiKey });
+            if (url === current.baseUrl && apiKey === current.apiKey) continue;
+            changed.push(type);
+            settings[`imdbRs.library.${type}.url`] = url;
+            settings[`imdbRs.library.${type}.key`] = apiKey;
         }
-        // Cancel at any prompt leaves both services untouched.
-        for (const { type, url, apiKey } of pending) {
-            GM_setValue(`imdbRs.library.${type}.url`, url);
-            GM_setValue(`imdbRs.library.${type}.key`, apiKey);
-            GM_deleteValue(`imdbRs.library.${type}.cache.v1`);
+        // A prompt can stay open while another tab replaces the credentials.
+        for (const [type, state] of original) {
+            if (!isCurrent(type, state)) return notifyManual('Library settings changed in another tab. Nothing saved. Try again.');
         }
-        notifyManual('Library-status settings saved. Reload the page to apply them.');
+        if (changed.length) invalidateLibrary(changed, settings);
+        notifyManual('Library-status settings saved.');
     }
     GM_registerMenuCommand('Configure library status', configureLibrary);
 
     function refreshLibrary() {
-        // Invalidate pending reads before asking the core to start fresh ones.
-        libraryGeneration++;
-        libraryRequests.clear();
-        for (const type of ['movie', 'tv']) GM_deleteValue(`imdbRs.library.${type}.cache.v1`);
-        libraryFailures.clear();
-        globalThis[INSTANCE_KEY]?.refreshLibraryStatus?.();
+        invalidateLibrary(libraryTypes);
     }
     GM_registerMenuCommand('Refresh library status', refreshLibrary);
 

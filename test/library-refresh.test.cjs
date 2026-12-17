@@ -7,25 +7,27 @@ const path = require('node:path');
 const core = fs.readFileSync(path.join(__dirname, '..', 'imdb-radarr-sonarr.user.js'), 'utf8');
 const loader = fs.readFileSync(path.join(__dirname, '..', 'imdb-radarr-sonarr-loader.user.js'), 'utf8');
 const services = { movie: 'Radarr', tv: 'Sonarr' };
-const cacheKey = type => `imdbRs.library.${type}.cache.v1`;
+const cacheKey = type => `imdbRs.library.${type}.cache.v2`;
 const rows = (type, id) => [{ id, tmdbId: type === 'movie' ? 77 : 88, titleSlug: `${type}-${id}` }];
 
 // Exercise the real menu, loader, core, and DOM with an explicit response order
 // and clock. No API server, private credentials, or wall-clock sleeps are needed.
-function setup(t, types = ['movie', 'tv']) {
+function setup(t, types = ['movie', 'tv'], sharedStorage) {
     const html = types.map(type => `<article id="${type}"><a href="https://www.themoviedb.org/${type}/${type === 'movie' ? 77 : 88}">${type}</a></article>`).join('');
     const dom = new JSDOM(html, { url: 'https://catalog.example.org/', runScripts: 'outside-only' });
     const w = dom.window;
     t.after(() => { w[Symbol.for('shared.imdb.radarr.sonarr.instance')]?.observer?.disconnect(); w.close(); });
     let now = 1_800_000_000_000;
     const frames = [], requests = [], opened = [], menus = new Map();
-    const storage = new Map([
+    const storage = sharedStorage || new Map([
         ['imdbRsLoader.sharedCore.source.v2', core],
         ['imdbRsLoader.sharedCore.lastAttempt.v2', now]
     ]);
-    for (const [type, service] of Object.entries(services)) {
-        storage.set(`imdbRs.library.${type}.url`, `https://${service.toLowerCase()}.example.com`);
-        storage.set(`imdbRs.library.${type}.key`, 'local-test-key');
+    if (!sharedStorage) {
+        for (const [type, service] of Object.entries(services)) {
+            storage.set(`imdbRs.library.${type}.url`, `https://${service.toLowerCase()}.example.com`);
+            storage.set(`imdbRs.library.${type}.key`, 'local-test-key');
+        }
     }
     w.Date.now = () => now;
     w.setTimeout = () => 0;
@@ -33,6 +35,11 @@ function setup(t, types = ['movie', 'tv']) {
     w.open = url => opened.push(url);
     w.GM_getValue = (key, fallback) => storage.has(key) ? storage.get(key) : fallback;
     w.GM_setValue = (key, value) => storage.set(key, value);
+    w.GM_setValues = values => {
+        for (const [key, value] of Object.entries(values)) storage.set(key, value);
+    };
+    const listeners = new Map();
+    w.GM_addValueChangeListener = (key, callback) => listeners.set(key, callback);
     w.GM_deleteValue = key => storage.delete(key);
     w.GM_registerMenuCommand = (name, callback) => menus.set(name, callback);
     w.GM_xmlhttpRequest = request => requests.push(request);
@@ -41,6 +48,16 @@ function setup(t, types = ['movie', 'tv']) {
         w, requests, storage, opened,
         button: type => w.document.querySelector(`#${type} button`),
         pending: type => requests.filter(request => request.url.endsWith(type === 'tv' ? '/series' : '/movie')),
+        signal(type, hidden) {
+            Object.defineProperty(w.document, 'hidden', { value: hidden, configurable: true });
+            const key = `imdbRs.library.${type}.revision`;
+            listeners.get(key)(key, '', storage.get(key), true);
+        },
+        configure(...answers) {
+            w.prompt = () => answers.shift();
+            w.alert = () => {};
+            menus.get('Configure library status')();
+        },
         refresh: () => menus.get('Refresh library status')(),
         focus: () => w.dispatchEvent(new w.Event('focus')),
         advance: ms => { now += ms; },
@@ -59,6 +76,49 @@ function respond(request, data) {
 }
 
 for (const [type, service] of Object.entries(services)) {
+    test(`${service}: a visible tab picks up a disabled service without another API call`, async t => {
+        const page = setup(t, [type]);
+        await page.settle();
+        respond(page.pending(type)[0], rows(type, 1));
+        await page.settle();
+        const editor = setup(t, [type], page.storage);
+        await editor.settle();
+        assert.equal(editor.requests.length, 0);
+        assert.equal(editor.button(type).textContent, `✓ In ${service}`);
+        editor.configure('', '');
+        await editor.settle();
+        assert.match(editor.button(type).title, /not configured/);
+        page.signal(type, false);
+        await page.settle();
+        assert.match(page.button(type).title, /not configured/);
+        assert.equal(page.pending(type).length, 1);
+        page.button(type).click();
+        assert.match(page.opened.at(-1), /\/add\/new\?/);
+    });
+
+    test(`${service}: a restored tab discards its pending result and uses the other tab's refreshed cache`, async t => {
+        const page = setup(t, [type]);
+        await page.settle();
+        const other = setup(t, [type], page.storage);
+        other.refresh();
+        await other.settle();
+        assert.equal(other.pending(type).length, 1);
+        page.signal(type, true);
+        await page.settle();
+        assert.equal(page.pending(type).length, 1, 'remote changes do not wake a hidden tab');
+        respond(other.pending(type)[0], rows(type, 2));
+        await other.settle();
+        page.w.dispatchEvent(new page.w.Event('pageshow'));
+        await page.settle();
+        respond(page.pending(type)[0], rows(type, 1));
+        page.focus();
+        await page.settle();
+        assert.equal(page.pending(type).length, 1, 'the shared cache suffices');
+        assert.equal(page.storage.get(cacheKey(type)).rows[0].id, 2);
+        page.button(type).click();
+        assert.ok(page.opened.at(-1).endsWith('/' + type + '-2'));
+    });
+
     for (const oldFirst of [true, false]) {
         test(`${service}: refresh ignores an old response arriving ${oldFirst ? 'before' : 'after'} the fresh response`, async t => {
             const h = setup(t, [type]);
