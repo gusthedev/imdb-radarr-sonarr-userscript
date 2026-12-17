@@ -1,7 +1,9 @@
 // ==UserScript==
-// @name         IMDb to Radarr/Sonarr Loader
-// @namespace    local.imdb.radarr.sonarr.loader
-// @version      1.7.1
+// @name         IMDb to Radarr/Sonarr (Smart + Global)
+// @namespace    http://tampermonkey.net/
+// @version      5.8.3
+// @updateURL    https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
+// @downloadURL  https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @description  Loads the shared IMDb/TMDB/TVDB-to-Radarr/Sonarr script with private local configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -17,20 +19,54 @@
 // @grant        GM_deleteValue
 // @grant        GM_registerMenuCommand
 // @connect      api.github.com
-// @connect      sonarr.example.com
-// @connect      radarr.example.com
 // @noframes
 // ==/UserScript==
 
 (function () {
     'use strict';
 
-    const excludedDomains = ['example.com'];
     const hostname = location.hostname.toLowerCase().replace(/\.$/, '');
-    if (['x.com', 'twitter.com', ...excludedDomains].some(value => {
-        const domain = value.toLowerCase().replace(/^\.+|\.+$/g, '');
-        return domain && (hostname === domain || hostname.endsWith('.' + domain));
-    })) return;
+    const matchesDomain = domain => hostname === domain || hostname.endsWith('.' + domain);
+    if (['x.com', 'twitter.com', 'mdblist.com'].some(matchesDomain)) return;
+
+    // Keep add-screen destinations separate from the optional API credentials.
+    const PROFILE_KEY = 'imdbRsLoader.profile.v1';
+    const savedProfile = GM_getValue(PROFILE_KEY, null);
+    const excludedDomains = savedProfile?.excludedDomains || [];
+    if (excludedDomains.some(matchesDomain)) return;
+
+    function serviceUrl(input) {
+        try {
+            const url = new URL(input);
+            if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password &&
+                !url.href.includes('?') && !url.href.includes('#')) return url.href.replace(/\/$/, '');
+        } catch { /* Invalid or missing address. */ }
+        return '';
+    }
+
+    // Older installations may already have both destinations in library settings.
+    const radarrBaseUrl = serviceUrl(savedProfile?.radarrBaseUrl || GM_getValue('imdbRs.library.movie.url', ''));
+    const sonarrBaseUrl = serviceUrl(savedProfile?.sonarrBaseUrl || GM_getValue('imdbRs.library.tv.url', ''));
+    GM_registerMenuCommand('Configure Radarr and Sonarr', () => {
+        const next = {};
+        for (const [name, current] of [['Radarr', radarrBaseUrl], ['Sonarr', sonarrBaseUrl]]) {
+            const input = window.prompt(name + ' address (base URL, no API key)', current);
+            if (input === null) return;
+            const url = serviceUrl(input);
+            if (!url) return notifyManual('Use an HTTP(S) base URL without credentials, query, or fragment. Nothing saved.');
+            next[name.toLowerCase() + 'BaseUrl'] = url;
+        }
+        const skip = window.prompt('Skip these domains and their subdomains (comma-separated, optional)', excludedDomains.join(', '));
+        if (skip === null) return;
+        next.excludedDomains = skip.toLowerCase().split(',').map(d => d.trim().replace(/^\.+|\.+$/g, '')).filter(Boolean);
+        if (next.excludedDomains.some(d => !/^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/.test(d))) {
+            return notifyManual('Enter domain names without URLs or wildcards. Nothing saved.');
+        }
+        GM_setValue(PROFILE_KEY, next);
+        notifyManual('Addresses saved. Reload the page. Optional library connections are managed separately.');
+    });
+    if (!radarrBaseUrl || !sonarrBaseUrl) return;
+    if (!savedProfile) GM_setValue(PROFILE_KEY, { radarrBaseUrl, sonarrBaseUrl, excludedDomains });
 
     // These are supplied only by the trusted core on an IMDb title page.
     const TYPE_KEY = 'imdbRs.titleTypes.v1';
@@ -54,7 +90,7 @@
 
     const AMBIGUOUS_BEHAVIOR_KEY = 'imdbRsLoader.ambiguousBehavior.v1';
     const storedAmbiguousBehavior = GM_getValue(AMBIGUOUS_BEHAVIOR_KEY, 'both');
-    // These remain private in Tampermonkey storage. Add the chosen hosts to @connect.
+    // Approve only the selected API hosts in Tampermonkey.
     const LIBRARY_CONNECTIONS = {
         movie: { baseUrl: GM_getValue('imdbRs.library.movie.url', ''), apiKey: GM_getValue('imdbRs.library.movie.key', '') },
         tv: { baseUrl: GM_getValue('imdbRs.library.tv.url', ''), apiKey: GM_getValue('imdbRs.library.tv.key', '') }
@@ -84,11 +120,9 @@
                 resolve({ state: 'unavailable' });
             };
             try {
-                const base = new URL(connection.baseUrl);
-                if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
-                    fail(); return;
-                }
-                const url = base.href.replace(/\/$/, '') + '/api/v3/' + (type === 'tv' ? 'series' : 'movie');
+                const base = serviceUrl(connection.baseUrl);
+                if (!base) { fail(); return; }
+                const url = base + '/api/v3/' + (type === 'tv' ? 'series' : 'movie');
                 GM_xmlhttpRequest({
                     method: 'GET', url, timeout: 30_000, redirect: 'error', anonymous: true,
                     headers: { 'X-Api-Key': connection.apiKey, Accept: 'application/json' },
@@ -122,10 +156,8 @@
         return request;
     }
 
-    // Keep your real service URLs in your locally installed copy of this loader.
     globalThis.IMDB_RS_CONFIG = Object.freeze({
-        sonarrBaseUrl: 'https://sonarr.example.com',
-        radarrBaseUrl: 'https://radarr.example.com',
+        sonarrBaseUrl, radarrBaseUrl,
         ambiguousImdbBehavior: ['both', 'radarr', 'sonarr'].includes(storedAmbiguousBehavior)
             ? storedAmbiguousBehavior
             : 'both',
@@ -418,14 +450,11 @@
         for (const [type, name] of [['movie', 'Radarr'], ['tv', 'Sonarr']]) {
             const current = LIBRARY_CONNECTIONS[type];
             const defaultUrl = current.baseUrl || globalThis.IMDB_RS_CONFIG[type === 'movie' ? 'radarrBaseUrl' : 'sonarrBaseUrl'];
-            const input = window.prompt(`${name} API base URL (blank disables status; its host must be in @connect):`, defaultUrl);
+            const input = window.prompt(`${name} API base URL (blank disables status):`, defaultUrl);
             if (input === null) return;
             const url = input.trim().replace(/\/$/, '');
-            if (url) {
-                try {
-                    const parsed = new URL(url);
-                    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) throw new Error();
-                } catch { notifyManual('Use an HTTP(S) base URL without credentials, query, or fragment.'); return; }
+            if (url && !serviceUrl(url)) {
+                notifyManual('Use an HTTP(S) base URL without credentials, query, or fragment.'); return;
             }
             const keep = url === current.baseUrl && current.apiKey;
             const key = url ? window.prompt(`${name} API key${keep ? ' (blank keeps current key)' : ''}:`, '') : '';

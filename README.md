@@ -6,14 +6,15 @@ X and Twitter (including subdomains) are excluded to avoid interfering with repl
 
 ## Privacy model
 
-The public core contains no Radarr or Sonarr hostname, credential, token, or API key. Private service URLs stay in a small loader installed locally in Tampermonkey.
+The loader and shared core are public. Each browser keeps its service addresses, optional API keys and exclusions in Tampermonkey storage.
 
 ## Installation
 
-1. Copy `imdb-radarr-sonarr-loader.example.user.js` into Tampermonkey.
-2. Replace the example Radarr and Sonarr URLs with your own HTTPS URLs.
-3. Replace the sample `excludedDomains` list with the domains you want to skip. Use `[]` for none.
-4. Save the loader and disable older copies of the full userscript.
+1. [Install the loader](https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js) in Tampermonkey in Safari or Chrome. Keep only one enabled copy.
+2. Open a normal page such as Google. In Tampermonkey’s script menu, choose **Configure Radarr and Sonarr**. Enter both base URLs and any domains to skip, then reload. No API keys are required for add buttons.
+3. Use Tampermonkey’s normal **Check for userscript updates** for the loader. It downloads the same GitHub file in both browsers. A new installation stays idle until configured.
+
+For a local copy that uses the same name and namespace, confirm that Tampermonkey offers an update. Existing library URLs are used once as defaults if both are present. If your add-screen URLs differ, set them in **Configure Radarr and Sonarr**. Move custom metadata exclusions into **User excludes** and API permissions into **User domain whitelist** before switching. Older example copies with a different identity have separate storage.
 
 The loader runs a validated last-known-good cached core immediately, checks this repository for updates at most hourly using conditional requests, and falls back to a separate rollback core if a newly cached version cannot initialize. Tampermonkey menu commands can bypass caches for an update check, show active/cached/rollback versions, and choose how ambiguous IMDb links behave. Newly cached updates take effect on the next page load. This makes the GitHub repository a trusted code source, so review repository changes and protect the GitHub account with strong authentication.
 
@@ -27,7 +28,7 @@ Core 5.8.6 works with existing loaders. Select **Check for shared-core updates n
 - If Google omits the provider result, an explicit TV or movie search can still show **Search Sonarr** or **Search Radarr** when a Wikipedia or Apple TV link confirms the same title and type. A year before or after the title must match the Wikipedia URL or a dated Apple TV heading for the same title. For example, `arrival 2016 movie` shows **Arrival (2016)** and searches Radarr by name. A green check requires an exact library ID.
 - If you use the loader based on version 1.6.0 or later, **… → Check for updates** works directly on the page, including when the userscript menu is hard to reach. Reload after the update. **Refresh status** requests fresh data for exact IDs.
 
-Loader 1.7.1 keeps the last successfully started core available for rollback when several updates arrive before a reload. It also ignores stale replies from other tabs. To get this protection, update the existing Tampermonkey entry once. Preserve its name, namespace, URLs, private exclusions and `@connect` hosts. The core updater leaves your local loader alone.
+Loader 5.8.3 keeps the last successfully started core available for rollback when several updates arrive before a reload. It also ignores stale replies from other tabs. The core updater leaves your local loader alone.
 
 ## How titles are identified
 
@@ -44,7 +45,7 @@ The new loader remembers up to 500 confirmed IMDb IDs, their type and a timestam
 - `ambiguousImdbBehavior` accepts `both`, `radarr`, or `sonarr`. Use the Tampermonkey menu to cycle between them.
 - `excludedDomains` skips the listed domains and their subdomains.
 
-No API keys are needed for add-screen buttons. Optional library status requires your own API connections: add the API hosts to the private loader's `@connect` entries, then use **Configure library status** in the Tampermonkey menu and reload. With loader 1.7.0 or later, the same setup is available under **…** on a trusted local page served from a loopback address that contains a title link. Use addresses reachable from the browser’s computer. Keep real URLs and keys out of this repository.
+No API keys are needed for add-screen buttons. For optional library status, use **Configure library status** in the Tampermonkey menu and reload. Allow only your own API hosts when prompted, or add them to this script’s **User domain whitelist**. With loader 1.7.0 or later, the same setup is available under **…** on a trusted local page served from a loopback address that contains a title link. Use addresses reachable from the browser’s computer. Keep real URLs and keys out of this repository.
 
 Library checks use GET only, coalesce concurrent requests, cache compact results for five minutes, and back off for one minute after failures. Exact IMDb/TMDB/TVDB IDs can show “In Radarr/Sonarr” and open the existing title. Slug-only references and offline/login responses never claim a title is absent. **Refresh library status** clears cached results and failure backoff, starts fresh requests for displayed services, and ignores older pending responses. API keys stay in private Tampermonkey storage; the core receives only compact library metadata.
 
