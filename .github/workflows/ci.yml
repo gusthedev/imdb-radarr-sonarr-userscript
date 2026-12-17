@@ -37,6 +37,6 @@ jobs:
       - name: Check syntax
         run: |
           node --check imdb-radarr-sonarr.user.js
-          node --check imdb-radarr-sonarr-loader.example.user.js
+          node --check imdb-radarr-sonarr-loader.user.js
       - run: npm ci
       - run: npm test
