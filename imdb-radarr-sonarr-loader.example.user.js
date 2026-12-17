@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr Loader
 // @namespace    local.imdb.radarr.sonarr.loader
-// @version      1.7.0
+// @version      1.7.1
 // @description  Loads the shared IMDb/TMDB/TVDB-to-Radarr/Sonarr script with private local configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -148,6 +148,7 @@
     const STORAGE = Object.freeze({
         source: 'imdbRsLoader.sharedCore.source.v2',
         fallbackSource: 'imdbRsLoader.sharedCore.fallbackSource.v2',
+        startedSignature: 'imdbRsLoader.sharedCore.startedSignature.v2',
         etag: 'imdbRsLoader.sharedCore.etag.v2',
         lastAttempt: 'imdbRsLoader.sharedCore.lastAttempt.v2',
         rejectedSignature: 'imdbRsLoader.sharedCore.rejectedSignature.v2',
@@ -155,6 +156,7 @@
     });
 
     let activeSource = '';
+    let priorRollback = '';
     let updateInFlight = false;
 
     function metadataValue(source, key) {
@@ -214,23 +216,30 @@
         try {
             eval(`${source}\n//# sourceURL=imdb-radarr-sonarr.user.js`);
             if (!globalThis[INSTANCE_KEY]) throw new Error('The shared core returned without initializing.');
-            activeSource = source;
-            // Starting an older working version must not pardon a rejected update.
-            const rejected = GM_getValue(STORAGE.rejectedSignature, '');
-            if (rejected && rejected === sourceSignature(source)) {
-                GM_deleteValue(STORAGE.rejectedSignature);
-            }
-            return true;
         } catch (error) {
+            // A failed core may have registered before throwing. Let rollback run.
+            Reflect.deleteProperty(globalThis, INSTANCE_KEY);
             GM_setValue(STORAGE.rejectedSignature, sourceSignature(source));
             console.error('[IMDb to Radarr/Sonarr loader] Could not start the shared script.', error);
             return false;
         }
+        activeSource = source;
+        // Share successful starts across tabs. Only hash on first start after
+        // a download or when checking a previously rejected source.
+        const rejected = GM_getValue(STORAGE.rejectedSignature, '');
+        const started = GM_getValue(STORAGE.startedSignature, '');
+        if (rejected || !started) {
+            const signature = sourceSignature(source);
+            if (rejected === signature) GM_deleteValue(STORAGE.rejectedSignature);
+            if (signature !== started) GM_setValue(STORAGE.startedSignature, signature);
+        }
+        return true;
     }
 
     function startCachedCore() {
         const primary = readCachedSource(STORAGE.source, 'shared core');
         if (primary && executeSharedCore(primary)) return;
+        GM_deleteValue(STORAGE.startedSignature);
         if (primary) {
             GM_deleteValue(STORAGE.source);
             GM_deleteValue(STORAGE.etag);
@@ -260,6 +269,22 @@
         window.alert(`[IMDb to Radarr/Sonarr loader] ${message}`);
     }
 
+    function stageRollback(primary, fallback, nextSource, rejected) {
+        // A second download before reload must preserve the last working core.
+        if (primary && (primary === activeSource ||
+            GM_getValue(STORAGE.startedSignature, '') === sourceSignature(primary))) {
+            priorRollback = fallback;
+            GM_setValue(STORAGE.fallbackSource, primary);
+        } else if (nextSource === fallback) {
+            // The pending release was withdrawn before it ran.
+            if (priorRollback && priorRollback !== nextSource && sourceSignature(priorRollback) !== rejected) {
+                GM_setValue(STORAGE.fallbackSource, priorRollback);
+            } else GM_deleteValue(STORAGE.fallbackSource);
+        }
+        if (nextSource === activeSource) GM_setValue(STORAGE.startedSignature, sourceSignature(nextSource));
+        else GM_deleteValue(STORAGE.startedSignature);
+    }
+
     function checkForSharedCoreUpdate({ manual = false } = {}) {
         if (updateInFlight) {
             if (manual) notifyManual('An update check is already running.');
@@ -267,7 +292,8 @@
         }
 
         updateInFlight = true;
-        GM_setValue(STORAGE.lastAttempt, Date.now());
+        const attempt = Math.max(Date.now(), (Number(GM_getValue(STORAGE.lastAttempt, 0)) || 0) + 1);
+        GM_setValue(STORAGE.lastAttempt, attempt);
 
         const { primary, fallback } = readCachedSources();
         const previousSource = primary || fallback;
@@ -297,6 +323,15 @@
             onload(response) {
                 updateInFlight = false;
 
+                // Ignore replies superseded by another tab or a rollback. With
+                // two cold starts, let the first successful response fill the empty cache.
+                if (GM_getValue(STORAGE.source, '') !== primary ||
+                    (previousSource && GM_getValue(STORAGE.lastAttempt, 0) !== attempt)) {
+                    if (!activeSource) startCachedCore();
+                    if (manual) notifyManual('Another tab changed the shared core or started a newer check. Check shared-core status.');
+                    return;
+                }
+
                 if (response.status === 304 && previousSource) {
                     if (!activeSource) executeSharedCore(previousSource);
                     if (manual) notifyManual(`The shared core is current (${sharedCoreVersion(previousSource)}).`);
@@ -314,7 +349,8 @@
                 }
 
                 const version = sharedCoreVersion(nextSource);
-                if (sourceSignature(nextSource) === GM_getValue(STORAGE.rejectedSignature, '')) {
+                const rejected = GM_getValue(STORAGE.rejectedSignature, '');
+                if (rejected && sourceSignature(nextSource) === rejected) {
                     fail(`Shared core ${version} failed to start previously and was not saved again.`);
                     return;
                 }
@@ -328,7 +364,7 @@
                     }
                     executedNow = true;
                 }
-                if (previousSource && changed) GM_setValue(STORAGE.fallbackSource, previousSource);
+                if (changed && !executedNow) stageRollback(primary, fallback, nextSource, rejected);
                 GM_setValue(STORAGE.source, nextSource);
                 const nextEtag = responseHeader(response, 'etag');
                 if (nextEtag) GM_setValue(STORAGE.etag, nextEtag);
