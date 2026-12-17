@@ -5,7 +5,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const loaderSource = fs.readFileSync(
-    path.join(__dirname, '..', 'imdb-radarr-sonarr-loader.example.user.js'),
+    path.join(__dirname, '..', 'imdb-radarr-sonarr-loader.user.js'),
     'utf8'
 );
 
@@ -32,7 +32,13 @@ ${body}
 ${initialize ? `globalThis[Symbol.for('shared.imdb.radarr.sonarr.instance')] = { version: '${version}' };` : ''}`;
 }
 
-function runLoader({ storageValues = {}, storage = new Map(Object.entries(storageValues)),
+const profileKey = 'imdbRsLoader.profile.v1';
+const profile = {
+    radarrBaseUrl: 'https://radarr.example.com', sonarrBaseUrl: 'https://sonarr.example.com',
+    excludedDomains: ['example.com']
+};
+
+function runLoader({ configured = true, storageValues = {}, storage = new Map(Object.entries(storageValues)),
     response = null, requestFailure = '', hostname = 'www.google.com' } = {}) {
     const requests = [];
     const menus = new Map();
@@ -45,7 +51,8 @@ function runLoader({ storageValues = {}, storage = new Map(Object.entries(storag
         location: { hostname },
         console: { error() {}, info() {}, warn() {} },
         window: { alert: message => alerts.push(String(message)) },
-        GM_getValue: (key, fallback) => storage.has(key) ? storage.get(key) : fallback,
+        GM_getValue: (key, fallback) => storage.has(key) ? storage.get(key) :
+            (key === profileKey && configured ? profile : fallback),
         GM_setValue: (key, value) => storage.set(key, value),
         GM_deleteValue: key => storage.delete(key),
         GM_registerMenuCommand: (label, callback) => menus.set(label, callback),
@@ -75,6 +82,60 @@ test('loader leaves X and Twitter inactive even with an old cached core', () => 
         assert.equal(h.storage.size, 1);
         assert.equal(h.storage.get(STORAGE.source), cached);
     }
+});
+
+test('native updates retain the installed identity and point to the public loader', () => {
+    const url = 'https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js';
+    const fields = Object.fromEntries([...loaderSource.matchAll(/^\/\/ @(\w+) +(.+)$/gm)].map(([, k, v]) => [k, v]));
+    assert.equal(fields.name, 'IMDb to Radarr/Sonarr (Smart + Global)');
+    assert.equal(fields.namespace, 'http://tampermonkey.net/');
+    assert.equal(fields.updateURL, url);
+    assert.equal(fields.downloadURL, url);
+    assert.deepEqual([...loaderSource.matchAll(/^\/\/ @connect +(.+)$/gm)].map(m => m[1]), ['api.github.com']);
+});
+
+test('a fresh browser waits for setup and persists both destinations across updates', () => {
+    const first = runLoader({ configured: false });
+    assert.equal(first.context.IMDB_RS_CONFIG, undefined);
+    assert.equal(first.requests.length, 0);
+    assert.equal(first.storage.size, 0);
+    const answers = ['https://movies.invalid/radarr/', 'http://localhost:8989', '.Private.invalid, '];
+    first.context.window.prompt = () => answers.shift();
+    first.menus.get('Configure Radarr and Sonarr')();
+    const options = { configured: false, storage: first.storage };
+    const next = runLoader(options);
+    assert.equal(next.context.IMDB_RS_CONFIG.radarrBaseUrl, 'https://movies.invalid/radarr');
+    assert.equal(next.context.IMDB_RS_CONFIG.sonarrBaseUrl, 'http://localhost:8989');
+    assert.equal(next.requests.length, 1);
+    assert.equal(runLoader({ ...options, hostname: 'tv.private.invalid' }).menus.size, 0);
+    assert.equal(runLoader({ configured: false }).requests.length, 0);
+});
+
+test('address setup is atomic and cannot redirect existing credentials', () => {
+    const h = runLoader({ configured: false, storageValues: {
+        'imdbRs.library.movie.url': profile.radarrBaseUrl, 'imdbRs.library.movie.key': 'old-secret',
+        'imdbRs.library.tv.url': profile.sonarrBaseUrl
+    } });
+    const saved = h.storage.get(profileKey);
+    assert.equal(saved.radarrBaseUrl, profile.radarrBaseUrl);
+    assert.equal(saved.sonarrBaseUrl, profile.sonarrBaseUrl);
+    assert.equal(JSON.stringify(saved).includes('old-secret'), false);
+    const configure = (...answers) => {
+        h.context.window.prompt = () => answers.shift();
+        h.menus.get('Configure Radarr and Sonarr')();
+    };
+    for (const invalid of [null, 'file:///tmp', 'https://user:pass@host', 'https://host?key=1', 'https://host#key']) {
+        configure('https://new.invalid', invalid, '');
+        assert.equal(h.storage.get(profileKey), saved);
+    }
+    configure('https://new.invalid', profile.sonarrBaseUrl, null);
+    assert.equal(h.storage.get(profileKey), saved);
+    configure('https://new.invalid', profile.sonarrBaseUrl, '');
+    const page = runLoader({ configured: false, storage: h.storage });
+    assert.equal(page.context.IMDB_RS_CONFIG.radarrBaseUrl, 'https://new.invalid');
+    page.context.IMDB_RS_CONFIG.readLibrary('movie');
+    assert.equal(page.requests.at(-1).url, profile.radarrBaseUrl + '/api/v3/movie');
+    assert.equal(page.requests.at(-1).headers['X-Api-Key'], 'old-secret');
 });
 
 test('loader fetches the current branch through GitHub API raw media', () => {

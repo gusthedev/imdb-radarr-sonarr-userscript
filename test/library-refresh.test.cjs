@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const core = fs.readFileSync(path.join(__dirname, '..', 'imdb-radarr-sonarr.user.js'), 'utf8');
-const loader = fs.readFileSync(path.join(__dirname, '..', 'imdb-radarr-sonarr-loader.example.user.js'), 'utf8');
+const loader = fs.readFileSync(path.join(__dirname, '..', 'imdb-radarr-sonarr-loader.user.js'), 'utf8');
 const services = { movie: 'Radarr', tv: 'Sonarr' };
 const cacheKey = type => `imdbRs.library.${type}.cache.v1`;
 const rows = (type, id) => [{ id, tmdbId: type === 'movie' ? 77 : 88, titleSlug: `${type}-${id}` }];
