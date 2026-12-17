@@ -257,3 +257,83 @@ test('one menu refresh updates both services and clears successful cached status
     await h.settle();
     for (const type of Object.keys(services)) assert.match(h.button(type).title, /Not in library/);
 });
+
+for (const type of Object.keys(services)) {
+    test(`${services[type]}: switching API servers with another tab in flight uses only the replacement credentials`, async t => {
+        const page = setup(t);
+        await page.settle();
+        const other = type === 'tv' ? 'movie' : 'tv';
+        const old = page.pending(type)[0];
+        respond(page.pending(other)[0], rows(other, 1));
+        await page.settle();
+        const editor = setup(t, [], page.storage);
+        await editor.settle();
+        const replacement = 'https://replacement.invalid/app';
+        const answers = Object.keys(services).flatMap(service => service === type
+            ? [replacement, 'replacement-key']
+            : [page.storage.get(`imdbRs.library.${service}.url`), '']);
+        editor.configure(...answers);
+        // This tab missed the remote notification while suspended.
+        page.focus();
+        await page.settle();
+        assert.equal(page.pending(type).length, 2);
+        const fresh = page.pending(type)[1];
+        assert.equal(fresh.url, replacement + '/api/v3/' + (type === 'tv' ? 'series' : 'movie'));
+        assert.equal(fresh.headers['X-Api-Key'], 'replacement-key');
+        assert.equal(page.pending(other).length, 1, 'unaffected service uses its cache');
+        assert.equal(page.button(other).textContent, '✓ In ' + services[other]);
+        respond(fresh, []);
+        respond(old, rows(type, 1));
+        await page.settle();
+        assert.match(page.button(type).title, /Not in library/);
+        assert.equal(page.storage.get(cacheKey(type)).rows.length, 0);
+        page.signal(type, false);
+        await page.settle();
+        assert.equal(page.pending(type).length, 2, 'late notification does not trigger another request');
+    });
+}
+
+test('both services: changing keys, disabling and re-enabling refreshes checkmarks in the original tab', async t => {
+    const page = setup(t);
+    const editor = setup(t, [], page.storage);
+    await page.settle();
+    const types = Object.keys(services);
+    const urls = types.map(type => page.storage.get(`imdbRs.library.${type}.url`));
+    for (const type of types) respond(page.pending(type)[0], rows(type, 1));
+    await page.settle();
+    editor.configure(urls[0], 'updated-movie', urls[1], 'updated-tv');
+    for (const type of types) page.signal(type, false);
+    await page.settle();
+    for (const type of types) {
+        assert.equal(page.pending(type).length, 2);
+        assert.equal(page.pending(type)[1].headers['X-Api-Key'], 'updated-' + type);
+        assert.doesNotMatch(page.button(type).title, /Already in/);
+    }
+    editor.configure('', '');
+    for (const type of types) page.signal(type, false);
+    await page.settle();
+    for (const type of types) {
+        respond(page.pending(type)[1], rows(type, 2));
+        assert.match(page.button(type).title, /not configured/);
+        assert.equal(page.pending(type).length, 2);
+    }
+    await page.settle();
+    editor.configure(urls[0], 'new-movie', urls[1], 'new-tv');
+    for (const type of types) page.signal(type, true);
+    await page.settle();
+    assert.equal(page.requests.length, 4, 'hidden tab stays idle');
+    Object.defineProperty(page.w.document, 'hidden', { value: false });
+    page.w.document.dispatchEvent(new page.w.Event('visibilitychange'));
+    await page.settle();
+    for (const type of types) {
+        assert.equal(page.pending(type).length, 3);
+        const fresh = page.pending(type)[2];
+        assert.equal(fresh.headers['X-Api-Key'], 'new-' + type);
+        respond(fresh, rows(type, 3));
+    }
+    await page.settle();
+    for (const type of types) {
+        assert.equal(page.button(type).textContent, '✓ In ' + services[type]);
+        assert.equal(page.storage.get(cacheKey(type)).rows[0].id, 3);
+    }
+});
