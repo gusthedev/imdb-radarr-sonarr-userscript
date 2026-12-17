@@ -32,8 +32,8 @@ ${body}
 ${initialize ? `globalThis[Symbol.for('shared.imdb.radarr.sonarr.instance')] = { version: '${version}' };` : ''}`;
 }
 
-function runLoader({ storageValues = {}, response = null, requestFailure = '', hostname = 'www.google.com' } = {}) {
-    const storage = new Map(Object.entries(storageValues));
+function runLoader({ storageValues = {}, storage = new Map(Object.entries(storageValues)),
+    response = null, requestFailure = '', hostname = 'www.google.com' } = {}) {
     const requests = [];
     const menus = new Map();
     const alerts = [];
@@ -272,6 +272,123 @@ test('manual refresh replaces pending loader reads and prevents stale cache writ
     h.requests[1].onload({ status: 200, responseText: '[{"id":2}]' });
     await fresh;
     assert.equal(h.storage.get(cacheKey).rows[0].id, 2);
+});
+
+function beginUpdate(page) {
+    const count = page.requests.length;
+    page.menus.get('Check for shared-core updates now')();
+    assert.equal(page.requests.length, count + 1);
+    return page.requests.at(-1);
+}
+
+function manualUpdate(page, source) {
+    beginUpdate(page).onload({ status: 200, responseText: source, responseHeaders: 'ETag: "next"\r\n' });
+}
+
+test('consecutive downloads before reload keep the running core for offline rollback', () => {
+    const good = core('1.0.0');
+    const pending = core('1.1.0', "throw new Error('never started');");
+    const broken = core('1.2.0', "throw new Error('broken');");
+    const page = runLoader({
+        storageValues: { [STORAGE.source]: good, [STORAGE.lastAttempt]: 0 },
+        response: { status: 200, responseText: pending }
+    });
+    manualUpdate(page, broken);
+    assert.deepEqual(Array.from(page.context.__coreRuns), ['1.0.0']);
+    assert.equal(page.storage.get(STORAGE.source), broken);
+    page.menus.get('Show shared-core status')();
+    assert.match(page.alerts.at(-1), /Rollback: 1\.0\.0/);
+
+    const reload = runLoader({ storageValues: Object.fromEntries(page.storage), requestFailure: 'network' });
+    assert.deepEqual(Array.from(reload.context.__coreRuns), ['1.2.0', '1.0.0']);
+    assert.equal(reload.storage.get(STORAGE.source), good);
+    assert.equal(reload.storage.has(STORAGE.fallback), false);
+    assert.equal(reload.storage.has(STORAGE.etag), false);
+    assert.ok(reload.storage.get(STORAGE.rejected));
+    assert.equal(reload.requests.length, 0);
+});
+
+test('a successfully started update becomes the next rollback even after a repeated download', () => {
+    const second = core('1.1.0');
+    const first = runLoader({ storageValues: { [STORAGE.source]: core('1.0.0'), [STORAGE.lastAttempt]: Date.now() } });
+    manualUpdate(first, second);
+    const page = runLoader({ storageValues: Object.fromEntries(first.storage) });
+    const broken = core('1.2.0', "throw new Error('broken');");
+    manualUpdate(page, broken);
+    manualUpdate(page, broken);
+    assert.deepEqual(Array.from(page.context.__coreRuns), ['1.1.0']);
+    assert.equal(page.storage.get(STORAGE.fallback), second);
+    const reload = runLoader({ storageValues: Object.fromEntries(page.storage) });
+    assert.deepEqual(Array.from(reload.context.__coreRuns), ['1.2.0', '1.1.0']);
+    assert.equal(reload.storage.get(STORAGE.source), second);
+});
+
+test('another tab can confirm a pending update while an older tab is checking for the next one', () => {
+    const page = runLoader({ storageValues: { [STORAGE.source]: core('1.0.0'), [STORAGE.lastAttempt]: Date.now() } });
+    const { storage } = page;
+    const second = core('1.1.0');
+    manualUpdate(page, second);
+    const next = beginUpdate(page);
+    runLoader({ storage });
+    next.onload({ status: 200, responseText: core('1.1.0', 'throw Error("different bytes");') });
+    manualUpdate(page, core('1.2.0', '', false));
+    assert.equal(storage.get(STORAGE.fallback), second);
+    const reload = runLoader({ storage });
+    assert.deepEqual([...reload.context.__coreRuns], ['1.2.0', '1.1.0']);
+    assert.equal(storage.get(STORAGE.source), second);
+});
+
+test('late replies cannot undo a newer download or restore a failed update after rollback', () => {
+    const good = core('1.0.0');
+    const a = runLoader({ storageValues: { [STORAGE.source]: good, [STORAGE.lastAttempt]: Date.now() } });
+    const { storage } = a;
+    const b = runLoader({ storage });
+    const delayed = beginUpdate(a);
+    const broken = core('1.1.0', 'throw Error("broken");');
+    manualUpdate(b, broken);
+    delayed.onload({ status: 200, responseText: core('1.0.1'), responseHeaders: 'ETag: "late"' });
+    assert.equal(storage.get(STORAGE.source), broken);
+    assert.equal(storage.get(STORAGE.etag), '"next"');
+    const pending = beginUpdate(b);
+    runLoader({ storage });
+    pending.onload({ status: 200, responseText: core('1.2.0') });
+    assert.equal(storage.get(STORAGE.source), good);
+    assert.equal(storage.has(STORAGE.fallback), false);
+    assert.equal(storage.has(STORAGE.etag), false);
+    assert.ok(storage.get(STORAGE.rejected));
+});
+
+test('a core throwing after registering its instance cannot block the working rollback', () => {
+    const good = core('1.0.0');
+    const broken = core('1.1.0') + '\nthrow Error("startup failed");';
+    const page = runLoader({ storageValues: {
+        [STORAGE.source]: broken, [STORAGE.fallback]: good, [STORAGE.lastAttempt]: Date.now()
+    } });
+    assert.deepEqual([...page.context.__coreRuns], ['1.1.0', '1.0.0']);
+    assert.equal(page.storage.get(STORAGE.source), good);
+    page.menus.get('Show shared-core status')();
+    assert.match(page.alerts.at(-1), /Active: 1\.0\.0/);
+});
+
+test('withdrawing an untried update restores the previous distinct rollback', () => {
+    const good = core('1.0.0'), older = core('0.9.0');
+    const page = runLoader({ storageValues: {
+        [STORAGE.source]: good, [STORAGE.fallback]: older, [STORAGE.lastAttempt]: Date.now()
+    } });
+    manualUpdate(page, core('1.1.0'));
+    manualUpdate(page, good);
+    assert.equal(page.storage.get(STORAGE.source), good);
+    assert.equal(page.storage.get(STORAGE.fallback), older);
+});
+
+test('concurrent cold installs both start without waiting for another page to reload', () => {
+    const a = runLoader();
+    const b = runLoader({ storage: a.storage });
+    for (const page of [a, b]) {
+        page.requests[0].onload({ status: 200, responseText: core('1.0.0') });
+        assert.deepEqual([...(page.context.__coreRuns || [])], ['1.0.0']);
+    }
+    assert.equal(a.storage.has(STORAGE.fallback), false);
 });
 
 test('warm startup validates cached source only once', () => {

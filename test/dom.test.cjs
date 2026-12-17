@@ -1046,6 +1046,70 @@ test('title-only fallback handles a film link added by href and respects dismiss
     assert.ok(d.querySelector('.mdblist-link-wrap:not([data-promoted])'));
 });
 
+for (const [query, page, title, year, service] of [
+    ['arrival+2016+movie', 'Arrival_(2016_film)', 'Arrival', '2016', 'Radarr'],
+    ['shogun+tv+(2024)', 'Sh%C5%8Dgun_(2024_TV_series)', 'Shōgun', '2024', 'Sonarr'],
+    ['2019+film+1917', '1917_(2019_film)', '1917', '2019', 'Radarr'],
+    ['1917+2019+movie', '1917_(2019_film)', '1917', '2019', 'Radarr']
+]) {
+    test(`title-only year matching for ${query} preserves the title and never claims a library hit`, async t => {
+        let requests = 0, opened;
+        const h = setup(t, `<a href="https://en.wikipedia.org/wiki/${page}">Wikipedia</a>`,
+            'https://www.google.com/search?q=' + query, { readLibrary: async () => { requests++; } });
+        await h.settle();
+        const root = shortcut(h.w.document);
+        assert.ok(root, 'a typed link confirms the release year');
+        assert.equal(root.querySelector('strong').textContent, `${title} (${year})`);
+        assert.deepEqual(actions(root), ['Search ' + service]);
+        h.w.open = url => { opened = new URL(url); };
+        root.querySelector('.mdblist-btn').click();
+        assert.equal(opened.hostname, service.toLowerCase() + '.example.com');
+        assert.equal(opened.searchParams.get('term'), title);
+        assert.equal(requests, 0);
+    });
+}
+
+test('a year-qualified search ignores other releases, unconfirmed years and partial matches', async t => {
+    const h = setup(t, '<a href="https://en.wikipedia.org/wiki/Dune_(1984_film)">Dune</a>'
+        + '<a href="https://en.wikipedia.org/wiki/Dune_(2021_TV_series)">Dune</a>'
+        + '<a href="https://tv.apple.com/us/movie/dune/umc.cmc.abc">Dune</a>'
+        + '<a href="https://en.wikipedia.org/wiki/Dune_Part_Two_(2021_film)">Dune Part Two</a>',
+        'https://www.google.com/search?q=dune+2021+film');
+    const d = h.w.document;
+    await h.settle();
+    assert.equal(shortcut(d), undefined);
+    d.body.insertAdjacentHTML('beforeend', '<a href="https://en.wikipedia.org/wiki/Dune_(2021_film)">Dune</a>');
+    await h.settle();
+    assert.equal(shortcut(d)?.querySelector('strong').textContent, 'Dune (2021)');
+    h.w.history.replaceState({}, '', '/search?q=dune+movie+1984');
+    await h.settle();
+    assert.equal(shortcut(d)?.querySelector('strong').textContent, 'Dune (1984)');
+    h.w.history.replaceState({}, '', '/search?q=dune+2021+1984+film');
+    await h.settle();
+    assert.equal(shortcut(d), undefined);
+});
+
+test('an Apple TV heading can confirm the year only when it matches the movie slug', async t => {
+    const h = setup(t, '<a href="https://tv.apple.com/us/movie/dune/umc.cmc.abc"><h3>Watch Dune (1984) - Apple TV</h3></a>',
+        'https://www.google.com/search?q=dune+2021+film');
+    const d = h.w.document;
+    await h.settle();
+    assert.equal(shortcut(d), undefined);
+    d.querySelector('h3').textContent = 'Watch Another Film (2021) - Apple TV';
+    await h.settle();
+    assert.equal(shortcut(d), undefined);
+    d.querySelector('h3').textContent = 'Watch Dune (2021) - Apple TV';
+    await h.settle();
+    assert.equal(shortcut(d)?.querySelector('strong').textContent, 'Dune (2021)');
+});
+
+test('a four-digit title alone remains a title when a release year is available', async t => {
+    const h = setup(t, '<a href="https://en.wikipedia.org/wiki/1917_(2019_film)">1917</a>',
+        'https://www.google.com/search?q=1917+film');
+    await h.settle();
+    assert.equal(shortcut(h.w.document)?.querySelector('strong').textContent, '1917');
+});
+
 test('numeric TV titles are search terms, never library IDs', async t => {
     let requests = 0;
     const h = setup(t, '<a href="https://en.wikipedia.org/wiki/24_(TV_series)">24</a>',
