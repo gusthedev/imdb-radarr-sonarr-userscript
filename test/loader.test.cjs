@@ -58,9 +58,10 @@ function runLoader({ configured = true, storageValues = {}, storage = new Map(Ob
         GM_registerMenuCommand: (label, callback) => menus.set(label, callback),
         GM_xmlhttpRequest(request) {
             requests.push(request);
+            if (requestFailure === 'throw') throw new Error('denied');
             if (requestFailure === 'network') request.onerror(new Error('offline'));
             else if (requestFailure === 'timeout') request.ontimeout();
-            else if (response) request.onload(response);
+            else if (response && requests.length === 1) request.onload(response);
         }
     };
     context.globalThis = context;
@@ -136,6 +137,22 @@ test('address setup is atomic and cannot redirect existing credentials', () => {
     page.context.IMDB_RS_CONFIG.readLibrary('movie');
     assert.equal(page.requests.at(-1).url, profile.radarrBaseUrl + '/api/v3/movie');
     assert.equal(page.requests.at(-1).headers['X-Api-Key'], 'old-secret');
+});
+
+test('an old tab reads fresh address defaults and cannot overwrite settings changed during a prompt', () => {
+    const page = runLoader();
+    const external = { ...profile, radarrBaseUrl: 'https://other.invalid', excludedDomains: ['new.invalid'] };
+    page.storage.set(profileKey, external);
+    const defaults = [];
+    page.context.window.prompt = (message, value) => {
+        defaults.push(value);
+        if (defaults.length === 2) page.storage.set(profileKey, profile);
+        return value;
+    };
+    page.menus.get('Configure Radarr and Sonarr')();
+    assert.deepEqual(defaults, [external.radarrBaseUrl, profile.sonarrBaseUrl, 'new.invalid']);
+    assert.equal(page.storage.get(profileKey), profile);
+    assert.match(page.alerts.at(-1), /another tab/);
 });
 
 test('loader fetches the current branch through GitHub API raw media', () => {
@@ -510,6 +527,68 @@ function manualUpdate(page, source) {
     beginUpdate(page).onload({ status: 200, responseText: source, responseHeaders: 'ETag: "next"\r\n' });
 }
 
+test('first good startup retires the fallback, old signatures and both legacy sources', () => {
+    const current = core('1.1.0');
+    const page = runLoader({ storageValues: {
+        [STORAGE.source]: current, [STORAGE.fallback]: core('1.0.0'), [STORAGE.lastAttempt]: Date.now(),
+        'imdbRsLoader.sharedCore.source.v1': core('0.9.0'),
+        'imdbRsLoader.sharedCore.fallbackSource.v1': core('0.8.0'),
+        'imdbRsLoader.sharedCore.startedSignature.v2': 'obsolete',
+        [STORAGE.etag]: '"current"', [STORAGE.ambiguous]: 'radarr'
+    } });
+    assert.deepEqual([...page.storage.values()].filter(x => String(x).startsWith('// ==UserScript==')), [current]);
+    assert.equal(page.storage.has('imdbRsLoader.sharedCore.startedSignature.v2'), false);
+    assert.equal(page.storage.get(STORAGE.etag), '"current"');
+    assert.equal(page.storage.get(STORAGE.ambiguous), 'radarr');
+    assert.equal(page.syntaxChecks(), 1);
+    assert.equal(page.requests.length, 0);
+});
+
+test('a corrupt pending download restores the good copy before retiring it', () => {
+    const good = core('1.0.0');
+    const page = runLoader({ storageValues: {
+        [STORAGE.source]: 'not a core', [STORAGE.fallback]: good, [STORAGE.lastAttempt]: Date.now()
+    } });
+    assert.equal(page.storage.get(STORAGE.source), good);
+    assert.equal(page.storage.has(STORAGE.fallback), false);
+    assert.deepEqual([...page.context.__coreRuns], ['1.0.0']);
+});
+
+test('an unchanged response avoids reparsing and rewriting the active core', () => {
+    const source = core('1.0.0');
+    const page = runLoader({ storageValues: { [STORAGE.source]: source, [STORAGE.lastAttempt]: 0 } });
+    const writes = [];
+    const set = page.storage.set.bind(page.storage);
+    page.storage.set = (key, value) => { writes.push(key); return set(key, value); };
+    page.requests[0].onload({ status: 200, responseText: source, responseHeaders: 'etag: "new"' });
+    assert.equal(page.syntaxChecks(), 1);
+    assert.ok(!writes.includes(STORAGE.source));
+    assert.equal(page.storage.get(STORAGE.etag), '"new"');
+});
+
+for (const failure of ['abort', 'throw']) test('the updater can retry after ' + failure, () => {
+    const good = core('1.0.0');
+    const page = runLoader({ storageValues: { [STORAGE.source]: good, [STORAGE.lastAttempt]: 0 },
+        requestFailure: failure });
+    if (failure === 'abort') page.requests[0].onabort();
+    page.menus.get('Check for shared-core updates now')();
+    assert.equal(page.requests.length, 2);
+    assert.equal(page.storage.get(STORAGE.source), good);
+    if (failure === 'abort') {
+        page.requests[0].onerror(new Error('late event'));
+        page.menus.get('Check for shared-core updates now')();
+        assert.equal(page.requests.length, 2);
+    }
+});
+
+test('a cold tab can adopt another tab’s successful install when its own request fails', () => {
+    const first = runLoader();
+    const second = runLoader({ storage: first.storage });
+    first.requests[0].onload({ status: 200, responseText: core('1.0.0') });
+    second.requests[0].ontimeout();
+    assert.deepEqual([...second.context.__coreRuns], ['1.0.0']);
+});
+
 test('consecutive downloads before reload keep the running core for offline rollback', () => {
     const good = core('1.0.0');
     const pending = core('1.1.0', "throw new Error('never started');");
@@ -595,7 +674,7 @@ test('a core throwing after registering its instance cannot block the working ro
     assert.match(page.alerts.at(-1), /Active: 1\.0\.0/);
 });
 
-test('withdrawing an untried update restores the previous distinct rollback', () => {
+test('withdrawing an untried update leaves only the restored working core', () => {
     const good = core('1.0.0'), older = core('0.9.0');
     const page = runLoader({ storageValues: {
         [STORAGE.source]: good, [STORAGE.fallback]: older, [STORAGE.lastAttempt]: Date.now()
@@ -603,7 +682,7 @@ test('withdrawing an untried update restores the previous distinct rollback', ()
     manualUpdate(page, core('1.1.0'));
     manualUpdate(page, good);
     assert.equal(page.storage.get(STORAGE.source), good);
-    assert.equal(page.storage.get(STORAGE.fallback), older);
+    assert.equal(page.storage.has(STORAGE.fallback), false);
 });
 
 test('concurrent cold installs both start without waiting for another page to reload', () => {
@@ -705,4 +784,25 @@ test('only a local page can expose the setup command and it uses the existing pr
             assert.deepEqual(defaults, ['https://radarr.example.com', '', 'https://sonarr.example.com', '']);
         } else assert.equal(configure, undefined);
     }
+});
+
+test('metadata outside the header and duplicate versions cannot replace a working core', () => {
+    const source = core('1.0.0');
+    const page = runLoader({ storageValues: { [STORAGE.source]: source, [STORAGE.lastAttempt]: Date.now() } });
+    const next = core('1.1.0');
+    for (const invalid of [next.replace('// @version', '// @version 2.0.0\n// @version'),
+        next.replace('// @version', '// ==/UserScript==\n// @version'), 'not a header\n' + next]) {
+        manualUpdate(page, invalid);
+        assert.equal(page.storage.get(STORAGE.source), source);
+        assert.equal(page.storage.has(STORAGE.fallback), false);
+    }
+});
+
+test('a pending fallback is preserved if another tab stages an update during startup', () => {
+    const newer = core('1.1.0');
+    const current = core('1.0.0', 'GM_setValue("imdbRsLoader.sharedCore.source.v2", ' + JSON.stringify(newer) + ');');
+    const page = runLoader({ storageValues: { [STORAGE.source]: current,
+        [STORAGE.fallback]: core('0.9.0'), [STORAGE.lastAttempt]: Date.now() } });
+    assert.equal(page.storage.get(STORAGE.source), newer);
+    assert.ok(page.storage.has(STORAGE.fallback));
 });

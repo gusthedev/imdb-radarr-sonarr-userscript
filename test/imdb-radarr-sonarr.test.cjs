@@ -164,7 +164,6 @@ test('TVDB movies use a Radarr title search, never a TVDB ID search', () => {
     for (const slug of ['gianmarco-soresi-god-forbid', '377642']) {
         const reference = hook.extractMediaReference(link(`https://www.thetvdb.com/movies/${slug}/`, title));
         assert.deepEqual(plain(reference), { source: 'tvdb', id: slug, type: 'movie', term: title });
-        assert.deepEqual(plain(hook.serviceTypes(reference, true)), ['movie']);
     }
     assert.deepEqual(
         plain(hook.extractPageReference('https://thetvdb.com/movies/gianmarco-soresi-god-forbid', `${title} - TheTVDB.com`)),
@@ -182,16 +181,10 @@ test('TVDB movies use a Radarr title search, never a TVDB ID search', () => {
     }
 });
 
-test('ambiguous IMDb links offer both services while explicit TV evidence selects Sonarr', () => {
-    const imdbReference = { source: 'imdb', id: 'tt1234567', type: null, term: 'imdb:tt1234567' };
-    assert.deepEqual(plain(hook.serviceTypes(imdbReference, false)), ['movie', 'tv']);
-    assert.deepEqual(plain(hook.serviceTypes(imdbReference, true)), ['tv']);
-    assert.deepEqual(
-        plain(hook.serviceTypes({ source: 'tmdb', id: '550', type: 'movie', term: 'tmdb:550' }, true)),
-        ['movie']
-    );
-    assert.deepEqual(plain(hook.serviceTypes(imdbReference, false, 'radarr')), ['movie']);
-    assert.deepEqual(plain(hook.serviceTypes(imdbReference, false, 'sonarr')), ['tv']);
+test('ambiguous IMDb links respect the configured preference', () => {
+    assert.deepEqual(plain(hook.ambiguousTypes('both')), ['movie', 'tv']);
+    assert.deepEqual(plain(hook.ambiguousTypes('radarr')), ['movie']);
+    assert.deepEqual(plain(hook.ambiguousTypes('sonarr')), ['tv']);
 });
 
 test('control signatures are stable across separate core evaluations', () => {
@@ -209,23 +202,6 @@ test('control signatures are stable across separate core evaluations', () => {
         loadTestHook().controlSignature('tvdb:the-dispatcher:tv', reference, ['tv']),
         expected
     );
-
-    const existingControlFromAnotherEvaluation = {
-        dataset: {
-            ownerHref: 'https://www.thetvdb.com/series/the-dispatcher',
-            signature: expected
-        }
-    };
-    assert.equal(hook.hasMatchingControlMetadata(
-        existingControlFromAnotherEvaluation,
-        link('https://www.thetvdb.com/series/the-dispatcher'),
-        expected
-    ), true);
-    assert.equal(hook.hasMatchingControlMetadata(
-        existingControlFromAnotherEvaluation,
-        link('https://www.thetvdb.com/series/the-dispatcher'),
-        `${expected}-stale`
-    ), false);
 });
 
 test('comparable titles normalize provider suffixes', () => {

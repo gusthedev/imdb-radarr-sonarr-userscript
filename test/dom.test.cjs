@@ -360,7 +360,7 @@ test('manual refresh replaces a pending core request and ignores its late reject
     assert.equal(requests.length, 2);
 });
 
-test('many Google titles use a single ownership scan per batch without cloning cards', async t => {
+test('many Google titles need no document ownership scan or cloned cards', async t => {
     const h = setup(t, '', 'https://www.google.com/search?q=films');
     await h.settle();
     let ownerScans = 0, clones = 0;
@@ -375,7 +375,7 @@ test('many Google titles use a single ownership scan per batch without cloning c
         `<article><a href="https://themoviedb.org/movie/${i + 1}"><h3>Film ${i}</h3></a></article>`).join('');
     await h.settle();
     assert.equal(query('.mdblist-link-wrap').length, 40);
-    assert.equal(ownerScans, 1);
+    assert.equal(ownerScans, 0);
     assert.equal(clones, 0);
 });
 
@@ -1132,4 +1132,128 @@ test('title-only fallback requires an explicit type and an exact, independent ma
         await h.settle();
         assert.equal(shortcut(h.w.document), undefined, link);
     }
+});
+
+test('Google revises evidence when a snippet arrives, changes inside markup or is removed', async t => {
+    const h = setup(t, result('Example (2024)') + evidence('a.example', 'Example', 'Film')
+        + '<article id="late"><a href="https://b.example/review"><h3>Example</h3></a></article>', google);
+    const d = h.w.document;
+    await h.settle();
+    const root = shortcut(d);
+    const both = ['Add to Radarr', 'Add to Sonarr'];
+    assert.deepEqual(actions(root), both);
+    d.querySelector('#late').insertAdjacentHTML('beforeend', '<p><b>Film</b></p>');
+    await h.settle();
+    assert.deepEqual(actions(root), ['Add to Radarr']);
+    d.querySelector('#late b').firstChild.data = 'Season 1';
+    await h.settle();
+    assert.deepEqual(actions(root), both);
+    d.querySelector('#late b').textContent = 'Film';
+    await h.settle();
+    assert.deepEqual(actions(root), ['Add to Radarr']);
+    d.querySelector('#late p').remove();
+    await h.settle();
+    assert.deepEqual(actions(root), both);
+});
+
+test('Google stops counting two review links when they change to the same site', async t => {
+    const h = setup(t, result('Example') + evidence('a.example', 'Example - Movie')
+        + evidence('b.example', 'Example - Film'), google);
+    const d = h.w.document;
+    await h.settle();
+    assert.deepEqual(actions(shortcut(d)), ['Add to Radarr']);
+    d.querySelector('article:last-child a').href = 'https://a.example/other';
+    await h.settle();
+    assert.deepEqual(actions(shortcut(d)), ['Add to Radarr', 'Add to Sonarr']);
+});
+
+test('a Google shortcut removed by the host is restored without changing the inline owner', async t => {
+    const h = setup(t, result('Example (TV Series)'), google);
+    const d = h.w.document;
+    await h.settle();
+    const owner = d.querySelector('[data-promoted]');
+    shortcut(d).host.remove();
+    await h.settle();
+    assert.equal(d.querySelector('[data-promoted]'), owner);
+    assert.deepEqual(actions(shortcut(d)), ['Add to Sonarr']);
+    shortcut(d).querySelector('.search-title button').click();
+    await h.settle();
+    assert.equal(shortcut(d), undefined);
+    assert.ok(!owner.hasAttribute('data-promoted'));
+});
+
+test('an in-place Google result update neither scans every control nor exposes tracking parameters', async t => {
+    const h = setup(t, result('Example').replace('tt77/', 'tt77/?ref_=private-tracking'), google);
+    await h.settle();
+    const d = h.w.document;
+    const before = h.scans();
+    d.querySelector('h3').firstChild.data = 'Example (Movie)';
+    await h.settle();
+    assert.equal(h.scans(), before);
+    assert.ok(!d.querySelector('.mdblist-link-wrap').outerHTML.includes('private-tracking'));
+    assert.deepEqual(actions(shortcut(d)), ['Add to Radarr']);
+});
+
+test('a numbered title plus its release year outranks a different title containing just the year', async t => {
+    const h = setup(t, result('2019 (1917)', 'tt1') + result('1917 (2019)', 'tt2'),
+        'https://www.google.com/search?q=1917+2019+film');
+    await h.settle();
+    assert.equal(shortcut(h.w.document).querySelector('strong').textContent, '1917 (2019)');
+});
+
+test('retargeting a Google card restores the other copy of the old title', async t => {
+    const h = setup(t, result('First (TV Series)', 'tt11') + result('First (TV Series)', 'tt11'), google);
+    const d = h.w.document;
+    await h.settle();
+    assert.equal(d.querySelectorAll('.mdblist-link-wrap').length, 1);
+    d.querySelector('a').href = 'https://imdb.com/title/tt22/';
+    await h.settle();
+    assert.equal(d.querySelectorAll('.mdblist-link-wrap').length, 2);
+    assert.equal(shortcut(d).querySelector('select').options.length, 2);
+});
+
+test('a confirmed library match that expires no longer overrides an explicit title label', async t => {
+    let present = true;
+    const h = setup(t, result('First (TV Series)', 'tt11') + result('Second (Movie)', 'tt22'), google,
+        { readLibrary: async type => ({ state: 'ready', at: present ? 0 : Date.now(),
+            rows: type === 'movie' && present ? [{ imdbId: 'tt11', titleSlug: 'first' }] : [] }) });
+    const d = h.w.document;
+    await h.settle();
+    assert.deepEqual(actions(d.querySelector('article')), ['✓ In Radarr']);
+    present = false;
+    h.w.dispatchEvent(new h.w.Event('focus'));
+    await h.settle();
+    assert.deepEqual(actions(d.querySelector('article')), ['Sonarr']);
+});
+
+test('the Google options dialog follows the correct title when the title-only result changes', async t => {
+    const h = setup(t, '<a href="https://en.wikipedia.org/wiki/Arrival_(2016_film)">Arrival</a>'
+        + '<a href="https://en.wikipedia.org/wiki/Dune_(2021_film)">Dune</a>',
+        'https://www.google.com/search?q=arrival+movie');
+    const d = h.w.document;
+    await h.settle();
+    const proto = h.w.HTMLDialogElement.prototype;
+    proto.showModal ??= function () { this.open = true; };
+    proto.close ??= function () { this.open = false; this.dispatchEvent(new h.w.Event('close')); };
+    shortcut(d).querySelector('.imdb-rs-more').click();
+    const dialog = d.getElementById('imdb-rs-details').shadowRoot.querySelector('dialog');
+    assert.equal(dialog.open, true);
+    h.w.history.replaceState({}, '', '/search?q=dune+movie');
+    await h.settle();
+    assert.equal(dialog.open, false);
+    assert.equal(shortcut(d).querySelector('strong').textContent, 'Dune');
+});
+
+test('removing the JSON-LD type from a script discards a stale parent series', async t => {
+    const h = setup(t, '<script type="application/ld+json">{"@type":"TVEpisode","partOfSeries":{"url":"/title/tt99/"}}</script>',
+        'https://www.imdb.com/title/tt44/');
+    await h.settle();
+    const d = h.w.document;
+    assert.equal(providerButton(d).textContent, 'Add to Sonarr');
+    d.querySelector('script').type = 'application/json';
+    await h.settle();
+    let opened;
+    h.w.open = url => { opened = url; };
+    providerButton(d).click();
+    assert.match(opened, /tt44$/);
 });

@@ -16,19 +16,19 @@ The loader and shared core are public. Each browser keeps its service addresses,
 
 For a local copy that uses the same name and namespace, confirm that Tampermonkey offers an update. Existing library URLs are used once as defaults if both are present. If your add-screen URLs differ, set them in **Configure Radarr and Sonarr**. Move custom metadata exclusions into **User excludes** and API permissions into **User domain whitelist** before switching. Older example copies with a different identity have separate storage.
 
-The loader runs a validated last-known-good cached core immediately, checks this repository for updates at most hourly using conditional requests, and falls back to a separate rollback core if a newly cached version cannot initialize. Tampermonkey menu commands can bypass caches for an update check, show active/cached/rollback versions, and choose how ambiguous IMDb links behave. Newly cached updates take effect on the next page load. This makes the GitHub repository a trusted code source, so review repository changes and protect the GitHub account with strong authentication.
+Loader 5.8.5 normally stores one shared core and starts it immediately. When an update is pending, the loader temporarily keeps the last working version, even if several downloads arrive before reload. The next page load tries the update and removes the spare on successful startup. If startup fails, the previous core can still start offline. After that first successful start, a later failure requires a fresh download.
+
+Background checks use conditional requests at most once an hour while the core is running. Tampermonkey menu commands can bypass caches for an update check, show the active, cached and temporary rollback versions, and choose how ambiguous IMDb links behave. This makes the GitHub repository a trusted code source, so review repository changes and protect the GitHub account with strong authentication.
 
 ## Using the controls
 
-Core 5.8.6 works with existing loaders. Select **Check for shared-core updates now** and reload a result or title page. The script opens a search or an existing title in your app. You still confirm any addition there.
+Core 5.8.7 works with existing loaders. Select **Check for shared-core updates now** and reload a result or title page. The script opens a search or an existing title in your app. You still confirm any addition there.
 
 - A film icon opens Radarr and a TV icon opens Sonarr. A green check means the exact ID matched your library. The options button **…** shows the title, provider ID, reason for the choice, library status and current core version. On an IMDb result you can choose the other service there.
 - On IMDb, TMDB and TVDB, one control appears near the top of the title page. On Google, any inline title button triggers a shortcut in the upper right. Search terms rank the choices, so adding an actor’s name still works. Use the dropdown to switch titles or **×** to restore all inline buttons for this search. Only the selected button moves to the top.
 - For ambiguous IMDb results, Google title labels and matching Wikipedia or Apple TV links can identify the type. Two different sites can also confirm a movie or series when their results match the same title and have no conflicting year. The script checks up to 40 result labels and short excerpts, caches the evidence and makes no extra network requests for classification. When the evidence is inconclusive, both services remain available by default. The **…** menu always offers both for an IMDb search result.
 - If Google omits the provider result, an explicit TV or movie search can still show **Search Sonarr** or **Search Radarr** when a Wikipedia or Apple TV link confirms the same title and type. A year before or after the title must match the Wikipedia URL or a dated Apple TV heading for the same title. For example, `arrival 2016 movie` shows **Arrival (2016)** and searches Radarr by name. A green check requires an exact library ID.
 - If you use the loader based on version 1.6.0 or later, **… → Check for updates** works directly on the page, including when the userscript menu is hard to reach. Reload after the update. **Refresh status** requests fresh data for exact IDs.
-
-Loader 5.8.4 keeps the last successfully started core available for rollback when several updates arrive before a reload. It also ignores stale replies from other tabs. The core updater leaves your local loader alone.
 
 ## How titles are identified
 
@@ -49,7 +49,7 @@ No API keys are needed for add-screen buttons. For optional library status, use 
 
 Library checks use GET only, coalesce concurrent requests, cache compact results for five minutes, and back off for one minute after failures. Exact IMDb/TMDB/TVDB IDs can show “In Radarr/Sonarr” and open the existing title. Slug-only references and offline/login responses never claim a title is absent. **Refresh library status** clears cached results and failure backoff, starts fresh requests for displayed services, and ignores older pending responses. API keys stay in private Tampermonkey storage; the core receives only compact library metadata.
 
-After installing loader 5.8.4, reload any tabs you had open before the update. Older code can keep using its original connection until reloaded. The new loader uses a separate cache, so those tabs cannot overwrite a fresh result. Changing library settings or refreshing status invalidates pending reads across updated tabs in the same browser profile. Visible tabs can pick up the change immediately. Background tabs check when you return. No polling is required.
+After updating the loader, reload any tabs you had open before the update. Older code can keep using its original connection until reloaded. The new loader uses a separate cache, so those tabs cannot overwrite a fresh result. Changing library settings or refreshing status invalidates pending reads across updated tabs in the same browser profile. Visible tabs can pick up the change immediately. Background tabs check when you return. No polling is required.
 
 Library IDs are indexed once per response. The script skips status requests for title-only searches and checks the other service on demand when you expand an IMDb result. A change to one IMDb heading updates its own result without rebuilding the page’s title index. The script reuses buttons through hover events, delayed labels and library responses. X and Twitter remain excluded.
 

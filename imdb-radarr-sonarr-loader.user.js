@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Smart + Global)
 // @namespace    http://tampermonkey.net/
-// @version      5.8.4
+// @version      5.8.5
 // @updateURL    https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @description  Loads the shared IMDb/TMDB/TVDB-to-Radarr/Sonarr script with private local configuration.
@@ -50,19 +50,25 @@
     const radarrBaseUrl = serviceUrl(savedProfile?.radarrBaseUrl || GM_getValue('imdbRs.library.movie.url', ''));
     const sonarrBaseUrl = serviceUrl(savedProfile?.sonarrBaseUrl || GM_getValue('imdbRs.library.tv.url', ''));
     GM_registerMenuCommand('Configure Radarr and Sonarr', () => {
+        const original = GM_getValue(PROFILE_KEY, null);
         const next = {};
-        for (const [name, current] of [['Radarr', radarrBaseUrl], ['Sonarr', sonarrBaseUrl]]) {
+        for (const [name, current] of [['Radarr', original?.radarrBaseUrl || radarrBaseUrl],
+            ['Sonarr', original?.sonarrBaseUrl || sonarrBaseUrl]]) {
             const input = window.prompt(name + ' address (base URL, no API key)', current);
             if (input === null) return;
             const url = serviceUrl(input);
             if (!url) return notifyManual('Use an HTTP(S) base URL without credentials, query, or fragment. Nothing saved.');
             next[name.toLowerCase() + 'BaseUrl'] = url;
         }
-        const skip = window.prompt('Skip these domains and their subdomains (comma-separated, optional)', excludedDomains.join(', '));
+        const skipped = original?.excludedDomains || excludedDomains;
+        const skip = window.prompt('Skip these domains and their subdomains (comma-separated, optional)', skipped.join(', '));
         if (skip === null) return;
         next.excludedDomains = skip.toLowerCase().split(',').map(d => d.trim().replace(/^\.+|\.+$/g, '')).filter(Boolean);
         if (next.excludedDomains.some(d => !/^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/.test(d))) {
             return notifyManual('Enter domain names without URLs or wildcards. Nothing saved.');
+        }
+        if (JSON.stringify(original) !== JSON.stringify(GM_getValue(PROFILE_KEY, null))) {
+            return notifyManual('Addresses changed in another tab. Nothing saved. Try again.');
         }
         GM_setValue(PROFILE_KEY, next);
         notifyManual('Addresses saved. Reload the page. Optional library connections are managed separately.');
@@ -199,31 +205,46 @@
     const STORAGE = Object.freeze({
         source: 'imdbRsLoader.sharedCore.source.v2',
         fallbackSource: 'imdbRsLoader.sharedCore.fallbackSource.v2',
-        startedSignature: 'imdbRsLoader.sharedCore.startedSignature.v2',
         etag: 'imdbRsLoader.sharedCore.etag.v2',
         lastAttempt: 'imdbRsLoader.sharedCore.lastAttempt.v2',
         rejectedSignature: 'imdbRsLoader.sharedCore.rejectedSignature.v2',
         ambiguousBehavior: AMBIGUOUS_BEHAVIOR_KEY
     });
 
-    let activeSource = '';
-    let priorRollback = '';
-    let updateInFlight = false;
+    // Remove keys retired by earlier loaders once, without touching the live v2
+    // fallback until we know whether the downloaded core can start.
+    const migrated = 'imdbRsLoader.sharedCore.cleaned.v2';
+    if (!GM_getValue(migrated, false)) {
+        for (const field of ['source', 'fallbackSource', 'etag', 'rejectedSignature', 'lastAttempt']) {
+            GM_deleteValue('imdbRsLoader.sharedCore.' + field + '.v1');
+        }
+        GM_deleteValue('imdbRsLoader.sharedCore.startedSignature.v2');
+        GM_setValue(migrated, true);
+    }
 
-    function metadataValue(source, key) {
-        const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        return String(source || '').match(new RegExp(`^//\\s*@${escapedKey}\\s+(.+?)\\s*$`, 'm'))?.[1] || '';
+    let activeSource = '';
+    let updateInFlight;
+
+    function coreMetadata(source) {
+        const header = source.match(/^\/\/ ==UserScript==\r?\n([\s\S]*?)^\/\/ ==\/UserScript==[ \t]*\r?$/m);
+        if (!header || header.index !== 0) return null;
+        const fields = {};
+        for (const [, name, value] of header[1].matchAll(/^\/\/[ \t]+@(name|namespace|version)[ \t]+([^\r\n]*)/gm)) {
+            if (Object.hasOwn(fields, name)) return null;
+            fields[name] = value.trim();
+        }
+        return fields;
     }
 
     function sharedCoreVersion(source) {
-        return metadataValue(source, 'version') || 'unknown version';
+        return coreMetadata(source)?.version || 'unknown version';
     }
 
     function isValidSharedCore(source) {
         if (typeof source !== 'string' || source.length < 1_000 || source.length > 500_000) return false;
-        if (metadataValue(source, 'name') !== 'IMDb to Radarr/Sonarr (Shared Core)') return false;
-        if (metadataValue(source, 'namespace') !== 'shared.imdb.radarr.sonarr') return false;
-        if (!/^\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z.-]+)?$/.test(metadataValue(source, 'version'))) return false;
+        const fields = coreMetadata(source);
+        if (fields?.name !== 'IMDb to Radarr/Sonarr (Shared Core)' || fields.namespace !== 'shared.imdb.radarr.sonarr') return false;
+        if (!/^\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z.-]+)?$/.test(fields.version)) return false;
         if (!source.includes('globalThis.IMDB_RS_CONFIG')) return false;
 
         try {
@@ -245,25 +266,17 @@
 
     function readCachedSource(key, label) {
         const source = GM_getValue(key, '');
-        if (isValidSharedCore(source)) return source;
-        if (source) {
+        if (source === activeSource || isValidSharedCore(source)) return source;
+        if (source && GM_getValue(key, '') === source) {
             GM_deleteValue(key);
             console.warn(`[IMDb to Radarr/Sonarr loader] Discarded an invalid cached ${label}.`);
         }
         return '';
     }
 
-    function readCachedSources() {
-        const primary = readCachedSource(STORAGE.source, 'shared core');
-        if (!primary) GM_deleteValue(STORAGE.etag);
-        const fallback = readCachedSource(STORAGE.fallbackSource, 'fallback core');
-        return { primary, fallback: fallback === primary ? '' : fallback };
-    }
-
     // Callers validate source when reading the cache or receiving an update.
     function executeSharedCore(source) {
-        if (globalThis[INSTANCE_KEY]) return true;
-        if (activeSource) return false;
+        if (globalThis[INSTANCE_KEY] || activeSource) return source === activeSource;
         try {
             eval(`${source}\n//# sourceURL=imdb-radarr-sonarr.user.js`);
             if (!globalThis[INSTANCE_KEY]) throw new Error('The shared core returned without initializing.');
@@ -275,33 +288,31 @@
             return false;
         }
         activeSource = source;
-        // Share successful starts across tabs. Only hash on first start after
-        // a download or when checking a previously rejected source.
         const rejected = GM_getValue(STORAGE.rejectedSignature, '');
-        const started = GM_getValue(STORAGE.startedSignature, '');
-        if (rejected || !started) {
-            const signature = sourceSignature(source);
-            if (rejected === signature) GM_deleteValue(STORAGE.rejectedSignature);
-            if (signature !== started) GM_setValue(STORAGE.startedSignature, signature);
-        }
+        if (rejected && rejected === sourceSignature(source)) GM_deleteValue(STORAGE.rejectedSignature);
         return true;
     }
 
     function startCachedCore() {
+        if (activeSource || globalThis[INSTANCE_KEY]) return;
         const primary = readCachedSource(STORAGE.source, 'shared core');
-        if (primary && executeSharedCore(primary)) return;
-        GM_deleteValue(STORAGE.startedSignature);
-        if (primary) {
-            GM_deleteValue(STORAGE.source);
-            GM_deleteValue(STORAGE.etag);
+        if (primary && executeSharedCore(primary)) {
+            // A different tab may already have staged the next update.
+            if (GM_getValue(STORAGE.fallbackSource, '') && GM_getValue(STORAGE.source, '') === primary) {
+                GM_deleteValue(STORAGE.fallbackSource);
+            }
+            return;
         }
+        if (GM_getValue(STORAGE.source, '') !== primary) return;
+        if (primary) GM_deleteValue(STORAGE.source);
+        GM_deleteValue(STORAGE.etag);
         const fallback = readCachedSource(STORAGE.fallbackSource, 'fallback core');
         if (fallback && fallback !== primary && executeSharedCore(fallback)) {
+            if (GM_getValue(STORAGE.source, '') || GM_getValue(STORAGE.fallbackSource, '') !== fallback) return;
             GM_setValue(STORAGE.source, fallback);
             GM_deleteValue(STORAGE.fallbackSource);
-            GM_deleteValue(STORAGE.etag);
             console.warn(`[IMDb to Radarr/Sonarr loader] Restored shared core ${sharedCoreVersion(fallback)}.`);
-        } else if (fallback) {
+        } else if (fallback && GM_getValue(STORAGE.fallbackSource, '') === fallback) {
             GM_deleteValue(STORAGE.fallbackSource);
         }
     }
@@ -320,20 +331,14 @@
         window.alert(`[IMDb to Radarr/Sonarr loader] ${message}`);
     }
 
-    function stageRollback(primary, fallback, nextSource, rejected) {
-        // A second download before reload must preserve the last working core.
-        if (primary && (primary === activeSource ||
-            GM_getValue(STORAGE.startedSignature, '') === sourceSignature(primary))) {
-            priorRollback = fallback;
-            GM_setValue(STORAGE.fallbackSource, primary);
-        } else if (nextSource === fallback) {
-            // The pending release was withdrawn before it ran.
-            if (priorRollback && priorRollback !== nextSource && sourceSignature(priorRollback) !== rejected) {
-                GM_setValue(STORAGE.fallbackSource, priorRollback);
-            } else GM_deleteValue(STORAGE.fallbackSource);
-        }
-        if (nextSource === activeSource) GM_setValue(STORAGE.startedSignature, sourceSignature(nextSource));
-        else GM_deleteValue(STORAGE.startedSignature);
+    function saveUpdate(primary, nextSource) {
+        // No fallback means the cached core already started. Consult storage
+        // at commit time, since another tab can confirm it during the request.
+        const pending = GM_getValue(STORAGE.fallbackSource, '');
+        const working = pending || primary || activeSource;
+        if (!pending && working && working !== nextSource) GM_setValue(STORAGE.fallbackSource, working);
+        GM_setValue(STORAGE.source, nextSource);
+        if (pending === nextSource) GM_deleteValue(STORAGE.fallbackSource);
     }
 
     function checkForSharedCoreUpdate({ manual = false } = {}) {
@@ -342,12 +347,11 @@
             return;
         }
 
-        updateInFlight = true;
         const attempt = Math.max(Date.now(), (Number(GM_getValue(STORAGE.lastAttempt, 0)) || 0) + 1);
         GM_setValue(STORAGE.lastAttempt, attempt);
 
-        const { primary, fallback } = readCachedSources();
-        const previousSource = primary || fallback;
+        if (!activeSource && GM_getValue(STORAGE.source, '')) startCachedCore();
+        const primary = readCachedSource(STORAGE.source, 'shared core');
         const etag = !manual && primary ? GM_getValue(STORAGE.etag, '') : '';
         const headers = {
             Accept: 'application/vnd.github.raw+json',
@@ -359,33 +363,39 @@
             headers.Pragma = 'no-cache';
         }
 
+        function finish() {
+            if (updateInFlight !== request) return false;
+            updateInFlight = null;
+            return true;
+        }
+
         function fail(message, error) {
-            updateInFlight = false;
-            const suffix = activeSource || previousSource ? ' The cached core remains active.' : '';
+            if (!activeSource && GM_getValue(STORAGE.source, '')) startCachedCore();
+            const suffix = activeSource ? ' The cached core remains active.' : '';
             console.warn(`[IMDb to Radarr/Sonarr loader] ${message}${suffix}`, error || '');
             if (manual) notifyManual(`${message}${suffix}`);
         }
 
-        GM_xmlhttpRequest({
+        const request = {
             method: 'GET',
             url: manual ? `${SHARED_SCRIPT_URL}&tm_refresh=${Date.now()}` : SHARED_SCRIPT_URL,
             headers,
             timeout: REQUEST_TIMEOUT,
             onload(response) {
-                updateInFlight = false;
+                if (!finish()) return;
 
                 // Ignore replies superseded by another tab or a rollback. With
                 // two cold starts, let the first successful response fill the empty cache.
                 if (GM_getValue(STORAGE.source, '') !== primary ||
-                    (previousSource && GM_getValue(STORAGE.lastAttempt, 0) !== attempt)) {
+                    (primary && GM_getValue(STORAGE.lastAttempt, 0) !== attempt)) {
                     if (!activeSource) startCachedCore();
                     if (manual) notifyManual('Another tab changed the shared core or started a newer check. Check shared-core status.');
                     return;
                 }
 
-                if (response.status === 304 && previousSource) {
-                    if (!activeSource) executeSharedCore(previousSource);
-                    if (manual) notifyManual(`The shared core is current (${sharedCoreVersion(previousSource)}).`);
+                if (response.status === 304 && primary) {
+                    if (!activeSource) executeSharedCore(primary);
+                    if (manual) notifyManual(`The shared core is current (${sharedCoreVersion(primary)}).`);
                     return;
                 }
                 if (response.status !== 200) {
@@ -394,7 +404,7 @@
                 }
 
                 const nextSource = response.responseText;
-                if (!isValidSharedCore(nextSource)) {
+                if (!nextSource || (nextSource !== primary && !isValidSharedCore(nextSource))) {
                     fail('GitHub returned an invalid shared core; it was not saved.');
                     return;
                 }
@@ -406,17 +416,16 @@
                     return;
                 }
 
-                const changed = nextSource !== previousSource;
+                const changed = nextSource !== primary;
                 let executedNow = false;
-                if (!activeSource && !previousSource) {
+                if (!activeSource && !primary) {
                     if (!executeSharedCore(nextSource)) {
                         fail(`Shared core ${version} could not start and was not saved.`);
                         return;
                     }
                     executedNow = true;
                 }
-                if (changed && !executedNow) stageRollback(primary, fallback, nextSource, rejected);
-                GM_setValue(STORAGE.source, nextSource);
+                if (changed) saveUpdate(primary, nextSource);
                 const nextEtag = responseHeader(response, 'etag');
                 if (nextEtag) GM_setValue(STORAGE.etag, nextEtag);
                 else GM_deleteValue(STORAGE.etag);
@@ -427,17 +436,27 @@
                         : changed
                         ? `Shared core ${version} was saved. Reload the page to use it.`
                         : `The shared core is current (${version}).`);
-                } else if (changed && previousSource) {
+                } else if (changed && primary) {
                     console.info(`[IMDb to Radarr/Sonarr loader] Shared core ${version} cached for the next page load.`);
                 }
             },
             onerror(error) {
-                fail('The shared core update check failed.', error);
+                if (finish()) fail('The shared core update check failed.', error);
+            },
+            onabort() {
+                if (finish()) fail('The shared core update check was cancelled.');
             },
             ontimeout() {
-                fail('The shared core update check timed out.');
+                if (finish()) fail('The shared core update check timed out.');
             }
-        });
+        };
+        updateInFlight = request;
+        try {
+            GM_xmlhttpRequest(request);
+        } catch (error) {
+            if (finish()) fail('The shared core update check could not start.', error);
+            else throw error;
+        }
     }
 
     GM_registerMenuCommand('Check for shared-core updates now', () => {
@@ -445,7 +464,8 @@
     });
 
     GM_registerMenuCommand('Show shared-core status', () => {
-        const { primary, fallback } = readCachedSources();
+        const primary = readCachedSource(STORAGE.source, 'shared core');
+        const fallback = readCachedSource(STORAGE.fallbackSource, 'fallback core');
         const lastAttempt = Number(GM_getValue(STORAGE.lastAttempt, 0)) || 0;
         notifyManual([
             `Active: ${globalThis[INSTANCE_KEY]?.version || (activeSource ? sharedCoreVersion(activeSource) : 'none')}`,
