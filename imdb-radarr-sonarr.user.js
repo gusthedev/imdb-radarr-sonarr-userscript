@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Shared Core)
 // @namespace    shared.imdb.radarr.sonarr
-// @version      5.8.6
+// @version      5.8.7
 // @description  Adds Radarr and Sonarr controls for canonical IMDb, TMDB, and TVDB titles using loader-provided endpoints.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -18,7 +18,7 @@
 (function () {
     'use strict';
 
-    const CORE_VERSION = '5.8.6';
+    const CORE_VERSION = '5.8.7';
     const INSTANCE_KEY = Symbol.for('shared.imdb.radarr.sonarr.instance');
     if (globalThis[INSTANCE_KEY]) return;
 
@@ -411,10 +411,8 @@
         return null;
     }
 
-    function serviceTypes(reference, tvEvidence = false, ambiguousBehavior = config?.ambiguousImdbBehavior || 'both') {
-        if (reference.type === 'tv') return ['tv'];
-        if (reference.type === 'movie') return ['movie'];
-        if (tvEvidence || ambiguousBehavior === 'sonarr') return ['tv'];
+    function ambiguousTypes(ambiguousBehavior) {
+        if (ambiguousBehavior === 'sonarr') return ['tv'];
         if (ambiguousBehavior === 'radarr') return ['movie'];
         return ['movie', 'tv'];
     }
@@ -456,7 +454,7 @@
         const peers = link && peerIndex?.get(comparableTitleForLink(link));
         // A peer is only a hint. Check both cached libraries for an exact IMDb match.
         if (peers?.size === 1) return { types: [...peers], check: services, reason: 'Matching result title · check the year' };
-        return { types: serviceTypes(reference), check: services, reason: 'Type uncertain · choose movie or series' };
+        return { types: ambiguousTypes(config.ambiguousImdbBehavior), check: services, reason: 'Type uncertain · choose movie or series' };
     }
 
     function linkPlacementScore(link) {
@@ -477,7 +475,6 @@
         return JSON.stringify({ key, term: reference.term, types });
     }
 
-    const controlState = new WeakMap();
     const knownContainers = new WeakSet();
 
     // A placement check and its search scope often inspect the same header.
@@ -545,24 +542,6 @@
         return isGoogle
             && wrapper.parentElement === target.parentElement
             && Boolean(target.compareDocumentPosition?.(wrapper) & 4);
-    }
-
-    function rememberControl(wrapper, link, container, signature) {
-        wrapper.dataset.ownerHref = link.href;
-        wrapper.dataset.signature = signature;
-        controlState.set(wrapper, {
-            container,
-            owner: link,
-            ownerHref: link.href,
-            signature
-        });
-    }
-
-    function hasMatchingControlMetadata(wrapper, link, signature) {
-        const state = controlState.get(wrapper);
-        const ownerHref = wrapper.dataset.ownerHref || state?.ownerHref || '';
-        const storedSignature = wrapper.dataset.signature || state?.signature || '';
-        return ownerHref === link.href && storedSignature === signature;
     }
 
     function createResultControl(reference, link, container) {
@@ -701,6 +680,9 @@
             group = { root, more, pageLevel };
             controls.set(root, group);
         }
+        if (details?.group === group && (group.reference.term !== reference.term || group.heading !== routing.heading)) {
+            details.dialog.close();
+        }
         const changedHeading = isGoogle && !pageLevel && group.heading !== routing.heading;
         Object.assign(group, { reference, ...routing });
         if (changedHeading) group.searchTitle = group.heading && searchHeading(group);
@@ -747,6 +729,7 @@
                 if (generation !== libraryGeneration) return;
                 libraryInFlight.delete(type);
                 const ready = result?.state === 'ready' && Array.isArray(result.rows);
+                const previous = librarySnapshots.get(type)?.items;
                 librarySnapshots.set(type, {
                     state: ready ? 'ready' : result?.state === 'unconfigured' ? 'unconfigured' : 'unavailable',
                     at: ready && Number.isFinite(result.at) ? result.at : Date.now(),
@@ -757,7 +740,8 @@
                         if (details?.group === group) details.dialog.close();
                         controls.delete(root);
                     } else if (servicesToCheck(group).includes(type)
-                        || (group.reference.source === 'imdb' && match(group.reference, type))) renderControl(group);
+                        || (group.reference.source === 'imdb' && (match(group.reference, type)
+                            || previous?.has('imdb:' + group.reference.id)))) renderControl(group);
                 }
                 reconcileLibraryShortcut();
             });
@@ -808,7 +792,7 @@
             return child;
         }
         const header = append(dialog, 'header');
-        const link = controlState.get(group.root)?.owner;
+        const link = group.owner;
         const title = group.heading || textWithoutControls(group.pageLevel ? document.querySelector('h1') : link?.querySelector(HEADING) || link);
         append(header, 'h2', title && title.length <= 100 ? title : 'Title options').id = 'heading';
         append(header, 'button', 'Done').onclick = () => dialog.close();
@@ -989,13 +973,15 @@
             return { group, types, title, rank: -1 };
         }
         const { title, name, year } = group.searchTitle;
-        const wanted = intent.words === name ? null : intent.words.match(/\b(?:19|20)\d{2}\b/)?.[0];
-        const term = wanted ? intent.words.replace(wanted, '').trim().replace(/ +/g, ' ') : intent.words;
+        const dated = year && intent.words !== name && matchesSearchTitle(intent.words, name, year);
+        const wanted = dated ? year : intent.words === name ? null : intent.words.match(/\b(?:19|20)\d{2}\b/)?.[0];
+        const term = dated ? name : wanted ? intent.words.replace(wanted, '').trim().replace(/ +/g, ' ') : intent.words;
         const item = types.some(type => match(reference, type));
         // Prefer a complete title, then reordered words or a title with an extra actor name.
         let rank = term === name ? 12 : matchesTitleWords(name, term) ? 8
             : (' ' + term + ' ').includes(' ' + name + ' ') ? 4 + name.length / term.length : 0;
         if (wanted && year) rank += wanted === year ? 2 : -2;
+        if (dated && intent.words === name + ' ' + year) rank++;
         if (intent.type && !types.includes(intent.type)) rank--;
         return { group, title, year, name, rank, item, types };
     }
@@ -1032,11 +1018,13 @@
     // innerText or initiate a lookup just to classify a title.
     const RESULT_LABELS = TITLE_HINTS + ', a[href*="imdb.com/title/"][aria-label]';
     const RESULT_HINTS = RESULT_LABELS + ', a[href] h3, a[href] [role="heading"]';
-    let googleHints, hintSnippets;
+    const RESULT_CARD = 'article, [data-sokoban-container], .MjjYud, .g';
+    const SNIPPET = '[data-sncf], .VwiC3b, p';
+    let googleHints, hintCards;
     function resultHints() {
         if (googleHints) return googleHints;
         const hints = [];
-        hintSnippets = new WeakSet();
+        hintCards = new WeakSet();
         const results = document.querySelectorAll(RESULT_HINTS);
         for (let i = 0; i < Math.min(results.length, 40); i++) {
             const node = results[i];
@@ -1054,9 +1042,9 @@
             const link = node.closest('a[href]');
             if (!link?.hostname || link.matches(LINK_SELECTOR + ', ' + TITLE_HINTS)) continue;
             const heading = node.textContent.slice(0, 180);
-            const card = link.closest('article, [data-sokoban-container], .MjjYud, .g');
-            const snippet = card?.querySelector(HEADING) === node && card.querySelector('[data-sncf], .VwiC3b, p');
-            if (snippet) hintSnippets.add(snippet);
+            const card = link.closest(RESULT_CARD);
+            if (card) hintCards.add(card);
+            const snippet = card?.querySelector(HEADING) === node && card.querySelector(SNIPPET);
             const text = heading + ' ' + (snippet ? snippet.textContent.slice(0, 360) : '');
             const movie = /\b(?:movies?|films?)\b/i.test(text);
             const tv = /\b(?:episodes?|seasons?|tv series|tv show)\b/i.test(text);
@@ -1228,9 +1216,6 @@
             groups.get(key).push({ link, reference });
         }
 
-        // Treat matching controls as shared DOM state, not as private state owned by
-        // this particular evaluation. This lets a second loader/core evaluation
-        // adopt the existing control instead of creating an identical neighbor.
         // A transformed Google header can force controls outside the result
         // container, so controlSearchScope may cover several neighboring cards.
         // Keep each control owned by the container that created it; otherwise
@@ -1238,7 +1223,7 @@
         // another's button as Google updates or hovers those cards.
         const managedControls = Array.from(controlSearchScope(container).querySelectorAll(CONTROL_SELECTOR))
             .filter(wrapper => {
-                const state = controlState.get(wrapper);
+                const state = controls.get(wrapper);
                 return state ? state.container === container : container.contains(wrapper);
             });
         const controlsByKey = new Map();
@@ -1257,7 +1242,6 @@
                 linkPlacementScore(candidate.link) > linkPlacementScore(best.link) ? candidate : best
             );
             const routing = resolveTypes(preferred.reference, preferred.link, container, peerIndex);
-            const signature = controlSignature(key, preferred.reference, routing.types);
             const existing = controlsByKey.get(key) || [];
             let current = existing.find(wrapper => controls.has(wrapper) &&
                 isCurrentPlacement(wrapper, preferred.link, container));
@@ -1265,8 +1249,8 @@
                 if (wrapper !== current) wrapper.remove();
             }
             const other = googleOwners?.get(key);
-            if (!current && other?.isConnected && controlState.get(other)?.container !== container) {
-                const owner = controlState.get(other)?.owner;
+            if (!current && other?.isConnected && controls.get(other)?.container !== container) {
+                const owner = controls.get(other)?.owner;
                 // AI Overview citations can precede the real title result.
                 // Let the stronger result claim the one control, but keep
                 // equal-ranked owners stable across rescans and hover updates.
@@ -1274,10 +1258,8 @@
                 other.remove();
             }
             if (!current) current = createResultControl(preferred.reference, preferred.link, container);
-            if (!hasMatchingControlMetadata(current, preferred.link, signature) ||
-                controlState.get(current)?.owner !== preferred.link) {
-                rememberControl(current, preferred.link, container, signature);
-            }
+            routing.owner = preferred.link;
+            routing.container = container;
             if (isGoogle) {
                 const link = preferred.link;
                 const heading = link.querySelector(HEADING) || link.closest(HEADING);
@@ -1329,8 +1311,7 @@
         if (isGoogle && googleHints === null && controls.size) {
             for (const group of controls.values()) {
                 if (!group.needsHint || !group.root.isConnected) continue;
-                const container = controlState.get(group.root)?.container;
-                if (container) containers.add(container);
+                if (group.container) containers.add(group.container);
             }
         }
         if (!containers.size && controls.size === (shortcut ? 1 : 0)) {
@@ -1339,10 +1320,10 @@
         }
         const googleOwners = isGoogle ? new Map() : null;
         if (googleOwners) {
-            for (const wrapper of document.querySelectorAll(CONTROL_SELECTOR)) {
-                const owner = controlState.get(wrapper)?.owner;
-                if (owner?.isConnected && owner.matches(LINK_SELECTOR)) googleOwners.set(wrapper.dataset.mediaKey, wrapper);
-                else wrapper.remove();
+            for (const [wrapper, { owner, pageLevel }] of controls) {
+                if (pageLevel || !wrapper.isConnected) continue;
+                if (!owner?.isConnected || !owner.matches(LINK_SELECTOR)) wrapper.remove();
+                else googleOwners.set(wrapper.dataset.mediaKey, wrapper);
             }
         }
         if (isGoogle) flipCache = new WeakMap();
@@ -1397,25 +1378,28 @@
 
     const PROVIDER_METADATA = 'h1, title, script[type="application/ld+json"]';
     function touchesSelector(node, selector) {
-        const element = isElementNode(node) ? node : node?.parentElement;
-        return Boolean(element?.matches?.(selector) || element?.querySelector?.(selector));
+        return isElementNode(node) && (node.matches(selector) || Boolean(node.querySelector(selector)));
     }
 
     function handleMutations(mutations) {
         for (const mutation of mutations) {
             if (isOwnedNode(mutation.target)) continue;
-            const changed = [...(mutation.addedNodes || []), ...(mutation.removedNodes || [])];
-            if (mutation.type === 'childList' && changed.length && changed.every(isOwnedNode)) continue;
+            const changed = mutation.type === 'childList' ? [...mutation.addedNodes, ...mutation.removedNodes] : [];
+            if (mutation.type === 'childList' && changed.length && changed.every(isOwnedNode)) {
+                // If Google removes the panel, its owner would remain hidden.
+                if (shortcut && !shortcut.host.isConnected) queueRoot(document);
+                continue;
+            }
+            const target = isElementNode(mutation.target) ? mutation.target : mutation.target?.parentElement;
             if (providerPage) {
-                const target = isElementNode(mutation.target) ? mutation.target : mutation.target?.parentElement;
                 if (location.href !== providerCache?.href || target?.closest?.(PROVIDER_METADATA)
+                    || (mutation.attributeName === 'type' && target?.tagName === 'SCRIPT')
                     || changed.some(node => touchesSelector(node, PROVIDER_METADATA))) {
                     invalidateProvider();
                     queueRoot(document);
                 }
                 continue;
             }
-            const target = isElementNode(mutation.target) ? mutation.target : mutation.target?.parentElement;
             if (mutation.type === 'attributes') {
                 if (mutation.attributeName === 'itemtype') {
                     queueContainingKnownContainer(target);
@@ -1423,7 +1407,8 @@
                 }
                 if (!isAnchorNode(target)) continue;
                 if (googleHints && ((mutation.attributeName === 'href' && (target.matches(RESULT_LABELS)
-                    || /wikipedia\.org\/wiki\/|tv\.apple\.com\//.test(mutation.oldValue || '')))
+                    || /wikipedia\.org\/wiki\/|tv\.apple\.com\//.test(mutation.oldValue || '')
+                    || target.querySelector('h3, [role="heading"]')))
                     || (mutation.attributeName === 'aria-label' && target.matches(LINK_SELECTOR)))) {
                     googleHints = null;
                     queueRoot(target);
@@ -1432,27 +1417,34 @@
                 if (!target.matches(LINK_SELECTOR) && !wasMedia) continue;
                 if (mutation.attributeName === 'href') {
                     if (target.matches(PEERS) || /themoviedb\.org\/|thetvdb\.com\//.test(mutation.oldValue || '')) peerIndexDirty = true;
-                    if (isGoogle && wasMedia && !target.matches(LINK_SELECTOR)) queueRoot(document);
+                    // A reused card can surrender ownership even when the replacement
+                    // is also a media link. Ignore tracking-only URL changes.
+                    if (isGoogle && wasMedia) {
+                        const old = extractMediaReference({ href: mutation.oldValue });
+                        const next = extractMediaReference(target);
+                        if (!old || !next || referenceKey(old) !== referenceKey(next)) queueRoot(document);
+                    }
                 }
                 queueRoot(target);
                 queueContainingKnownContainer(target);
                 continue;
             }
             const heading = target?.closest?.(HEADING);
-            if (googleHints && (hintSnippets.has(target) || (heading?.closest('a[href]') && !heading.closest(LINK_SELECTOR))
-                || changed.some(node => isElementNode(node) && touchesSelector(node, RESULT_HINTS)))) {
+            if (googleHints && ((heading?.closest('a[href]') && !heading.closest(LINK_SELECTOR))
+                || (hintCards.has(target?.closest(RESULT_CARD)) && (target.closest(SNIPPET)
+                    || changed.some(node => touchesSelector(node, SNIPPET))))
+                || changed.some(node => touchesSelector(node, RESULT_HINTS)))) {
                 googleHints = null;
                 queueRoot(target);
             }
-            const peer = target?.closest?.(PEERS);
-            if (usePeers && (peer || heading?.querySelector(PEERS) || changed.some(node => touchesSelector(node, PEERS)))) {
+            if (usePeers && (target?.closest?.(PEERS) || heading?.querySelector(PEERS) || changed.some(node => touchesSelector(node, PEERS)))) {
                 peerIndexDirty = true;
                 queueRoot(target);
             } else if (heading || changed.some(node => touchesSelector(node, LINK_SELECTOR + ', ' + HEADING))) {
                 queueRoot(target?.closest?.(LINK_SELECTOR) || target);
             }
             // Restoring a duplicate's remaining owner needs a fresh candidate scan.
-            if (isGoogle && mutation.removedNodes?.length && [...mutation.removedNodes].some(node => touchesSelector(node, LINK_SELECTOR))) {
+            if (isGoogle && mutation.removedNodes.length && [...mutation.removedNodes].some(node => touchesSelector(node, LINK_SELECTOR))) {
                 queueRoot(document);
             }
             queueContainingKnownContainer(target);
@@ -1463,28 +1455,18 @@
         && globalThis.__IMDB_RS_TEST_HOOK__
         && typeof globalThis.__IMDB_RS_TEST_HOOK__ === 'object') {
         Object.assign(globalThis.__IMDB_RS_TEST_HOOK__, {
-            structuredDataTypes,
-            currentPageReference,
-            invalidateProvider,
-            handleMutations,
-            isOwnedNode,
-            createProviderPageControl,
             buildExplicitPeerIndex,
             controlSignature,
             extractPageReference,
             extractMediaReference,
             findPlacementTarget,
             controlSearchScope,
-            hasMatchingControlMetadata,
-            hasTVEvidence,
             isAnchorNode,
             isDocumentNode,
             isElementNode,
             isMediaProviderDomain,
-            mediaTypeFromStructuredTypes,
             normalizeComparableTitle,
-            referenceKey,
-            serviceTypes
+            ambiguousTypes
         });
         return;
     }
