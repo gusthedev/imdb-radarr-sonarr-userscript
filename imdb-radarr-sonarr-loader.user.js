@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Smart + Global)
 // @namespace    http://tampermonkey.net/
-// @version      5.8.6
+// @version      5.8.7
 // @updateURL    https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @description  Loads the shared IMDb/TMDB/TVDB-to-Radarr/Sonarr script with private local configuration.
@@ -197,17 +197,21 @@
         // Keep credential entry out of third-party sites. The menu remains available everywhere.
         configureLibrary: ['127.0.0.1', 'localhost', '[::1]'].includes(hostname) ? configureLibrary : undefined,
         resetTitleCache() { titleTypes = undefined; },
-        checkForUpdate: () => checkForSharedCoreUpdate(true)
+        checkForUpdate: () => checkForSharedCoreUpdate(true),
+        openSettings
     });
 
     // The raw.githubusercontent.com edge can serve an older branch revision for
     // several minutes. GitHub's contents API with the raw media type resolves
     // the current branch ref directly.
     const SHARED_SCRIPT_URL = 'https://api.github.com/repos/gusthedev/imdb-radarr-sonarr-userscript/contents/imdb-radarr-sonarr.user.js?ref=main';
+    const LOADER_VERSION_URL = 'https://api.github.com/repos/gusthedev/imdb-radarr-sonarr-userscript/contents/loader-version.txt?ref=main';
     const UPDATE_INTERVAL = 60 * 60 * 1000;
     const REQUEST_TIMEOUT = 15_000;
     const INSTANCE_KEY = Symbol.for('shared.imdb.radarr.sonarr.instance');
     const STORAGE = Object.freeze({
+        installed: 'imdbRsLoader.installed.v1',
+        published: 'imdbRsLoader.published.v1',
         source: 'imdbRsLoader.sharedCore.source.v2',
         fallbackSource: 'imdbRsLoader.sharedCore.fallbackSource.v2',
         etag: 'imdbRsLoader.sharedCore.etag.v2',
@@ -283,6 +287,7 @@
             return false;
         }
         activeCore = core;
+        refreshSettings();
         const rejected = GM_getValue(STORAGE.rejectedSignature, '');
         if (rejected && rejected === sourceSignature(source)) GM_deleteValue(STORAGE.rejectedSignature);
         return true;
@@ -434,6 +439,213 @@
         }
     }
 
+    // Only local Tampermonkey metadata can establish which loader was installed.
+    const LOADER_VERSION = '5.8.7';
+    const stable = value => typeof value === 'string' && value.length <= 47
+        && /^(?:0|[1-9]\d{0,14})(?:\.(?:0|[1-9]\d{0,14})){2}$/.test(value);
+    function release(info) {
+        if (!stable(info?.version)) return null;
+        const stamp = info.lastModified;
+        return { version: info.version, lastModified: Number.isSafeInteger(stamp) && stamp > 0 ? stamp : 0 };
+    }
+    const scriptInfo = () => typeof GM_info !== 'undefined' && GM_info?.script;
+    const running = release(scriptInfo()) || release({ version: LOADER_VERSION });
+
+    function compare(a, b) {
+        const x = a.split('.').map(Number), y = b.split('.').map(Number);
+        return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
+    }
+
+    function installedLoader() {
+        const latest = release(GM_getValue(STORAGE.installed)) || running;
+        const live = release(scriptInfo());
+        // Some managers update GM_info in place. Others only expose new installs in fresh tabs.
+        if (live && live.version !== running.version && (!live.lastModified || live.lastModified >= latest.lastModified)) return live;
+        return latest;
+    }
+    try {
+        // Record on startup only. Resuming an old tab must never undo a later installation.
+        const saved = release(GM_getValue(STORAGE.installed));
+        const dated = saved?.lastModified && running.lastModified;
+        const changed = dated ? running.lastModified > saved.lastModified ||
+            (running.lastModified === saved.lastModified && compare(running.version, saved.version) > 0)
+            : running.version !== saved?.version || running.lastModified > saved.lastModified;
+        if (changed) GM_setValue(STORAGE.installed, running);
+    } catch { /* Optional version sharing must not block cached startup. */ }
+
+    function pageAllowed() {
+        const profile = GM_getValue(PROFILE_KEY, null);
+        return profile && !profile.excludedDomains?.some(matchesDomain);
+    }
+
+    // This request accepts no caller input. Its response is never treated as script source.
+    function fetchLoaderVersion() {
+        return new Promise(resolve => {
+            let request;
+            function finish(version) {
+                window.clearTimeout(timer);
+                resolve(version);
+            }
+            const fail = () => finish(null);
+            // Anonymous requests can ignore the native timeout.
+            const timer = window.setTimeout(() => {
+                fail();
+                try { request?.abort?.(); } catch { /* Already closed. */ }
+            }, REQUEST_TIMEOUT);
+            try {
+                request = GM_xmlhttpRequest({
+                    method: 'GET', url: LOADER_VERSION_URL, anonymous: true, redirect: 'error', nocache: true,
+                    headers: { Accept: 'application/vnd.github.raw+json', 'X-GitHub-Api-Version': '2022-11-28' },
+                    timeout: REQUEST_TIMEOUT,
+                    onload({ status, responseText, finalUrl }) {
+                        if (status !== 200 || (finalUrl && finalUrl !== LOADER_VERSION_URL)
+                            || typeof responseText !== 'string' || responseText.length > 64) return fail();
+                        const version = responseText.replace(/\r?\n$/, '');
+                        finish(stable(version) ? version : null);
+                    },
+                    onerror: fail, ontimeout: fail, onabort: fail
+                });
+            } catch { fail(); }
+        });
+    }
+
+    let settings, watchingSettings = false;
+    const LEASE = REQUEST_TIMEOUT + 5_000;
+    function pending(check) {
+        const remaining = check?.until - Date.now();
+        return check?.owner && remaining > 0 && remaining <= LEASE;
+    }
+
+    function refreshSettings() {
+        if (!settings?.dialog.open) return;
+        const { status, notice, button, versions, checked } = settings;
+        versions.textContent = `Loader ${running.version} · Active core ${globalThis[INSTANCE_KEY]?.version || activeCore?.version || 'none'}`;
+        window.clearTimeout(settings.expiry);
+        button.disabled = false;
+        try {
+            const installed = installedLoader().version;
+            notice.textContent = compare(installed, running.version) > 0 ? `Loader ${installed} installed. Reload this tab to use it.` : '';
+            const check = GM_getValue(STORAGE.published);
+            const version = release(check)?.version;
+            checked.textContent = check?.lastAttempt ? 'Last loader check ' + new Date(check.lastAttempt).toLocaleTimeString() : '';
+            if (pending(check)) {
+                status.textContent = 'Checking for a newer loader…';
+                button.disabled = true;
+                // Recover if a tab closed mid-check. This never starts a request.
+                settings.expiry = window.setTimeout(refreshSettings, check.until - Date.now() + 5);
+            } else if (check?.failed || check?.owner) {
+                status.textContent = 'Loader check failed.' + (version ? ` Last known release ${version}.` : '');
+            } else if (version && compare(version, installed) > 0 && compare(version, running.version) > 0) {
+                status.textContent = `Loader ${version} available. Use Tampermonkey to update.`;
+            } else {
+                status.textContent = version ? `Published loader ${version}` : 'No loader check yet.';
+            }
+        } catch { status.textContent = 'Loader check unavailable.'; }
+    }
+
+    async function checkLoader(manual = false) {
+        try {
+            if (!settings?.dialog.open || !pageAllowed()) return;
+            const last = GM_getValue(STORAGE.published, null);
+            const age = Date.now() - last?.lastAttempt;
+            if (pending(last) || (!manual && age >= 0 && age < UPDATE_INTERVAL)) return;
+            const claim = { owner: Math.random().toString(36), until: Date.now() + LEASE,
+                lastAttempt: last?.lastAttempt || 0, version: release(last)?.version || '' };
+            const owns = () => pending(claim) && GM_getValue(STORAGE.published)?.owner === claim.owner;
+            GM_setValue(STORAGE.published, claim);
+            refreshSettings();
+            // Let concurrent tabs observe the same reservation before starting the request.
+            await new Promise(resolve => window.setTimeout(resolve, 100));
+            if (!owns()) return refreshSettings();
+            if (!pageAllowed()) {
+                GM_setValue(STORAGE.published, last);
+                return refreshSettings();
+            }
+            const lastAttempt = Date.now();
+            GM_setValue(STORAGE.published, { ...claim, lastAttempt });
+            const version = await fetchLoaderVersion();
+            if (owns()) GM_setValue(STORAGE.published, pageAllowed()
+                ? { version: version || claim.version, lastAttempt, failed: !version } : last);
+            refreshSettings();
+        } catch {
+            if (settings) {
+                settings.status.textContent = 'Loader check unavailable.';
+                settings.button.disabled = false;
+            }
+        }
+    }
+
+    function openSettings() {
+        if (!settings?.dialog.open) {
+            const host = document.createElement('div');
+            host.id = 'imdb-rs-settings';
+            const shadow = host.attachShadow({ mode: 'open' });
+            function append(parent, tag, text) {
+                const node = document.createElement(tag);
+                if (text) node.textContent = text;
+                parent.appendChild(node);
+                return node;
+            }
+            append(shadow, 'style', `
+                :host { color-scheme:light dark; }
+                dialog { width:min(360px, calc(100vw - 60px)); padding:18px; margin:auto; color:CanvasText;
+                    background:Canvas; border:1px solid #8886; border-radius:18px; font:14px/1.45 system-ui,sans-serif;
+                    box-shadow:0 12px 50px #0003; }
+                dialog::backdrop { background:#0c121e60; }
+                header, footer { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+                h2 { font-size:17px; margin:0; }
+                p { margin:8px 0; }
+                p:empty { display:none; }
+                p:first-of-type { padding-bottom:14px; border-bottom:1px solid #8885; }
+                footer { margin-top:16px; }
+                button { background:transparent; color:inherit; font:inherit; border:1px solid #8887;
+                    min-height:38px; border-radius:12px; padding:6px 10px; cursor:pointer; }
+                button:disabled { opacity:.6; cursor:wait; }
+                @media (pointer:coarse) { button { min-height:44px; } }
+            `);
+            const dialog = append(shadow, 'dialog');
+            dialog.setAttribute('aria-labelledby', 'heading');
+            const header = append(dialog, 'header');
+            append(header, 'h2', 'IMDb settings').id = 'heading';
+            append(header, 'button', 'Done').onclick = () => dialog.close();
+            const versions = append(dialog, 'p');
+            const notice = append(dialog, 'p');
+            const status = append(dialog, 'p');
+            const checked = append(dialog, 'small');
+            for (const node of [notice, status]) node.setAttribute('role', 'status');
+            const footer = append(dialog, 'footer');
+            const button = append(footer, 'button', 'Check loader now');
+            button.onclick = event => { if (event.isTrusted) checkLoader(true); };
+            append(footer, 'button', 'Check core now').onclick = event => {
+                if (event.isTrusted) checkForSharedCoreUpdate(true);
+            };
+            document.documentElement.appendChild(host);
+            settings = { dialog, versions, notice, status, button, checked };
+            dialog.addEventListener('close', () => {
+                if (settings?.dialog === dialog) {
+                    window.clearTimeout(settings.expiry);
+                    settings = null;
+                }
+                host.remove();
+            }, { once: true });
+            dialog.showModal();
+        }
+        if (!watchingSettings) {
+            watchingSettings = true;
+            window.addEventListener('focus', refreshSettings);
+            window.addEventListener('pageshow', refreshSettings);
+            document.addEventListener('visibilitychange', refreshSettings);
+            if (typeof GM_addValueChangeListener === 'function') {
+                for (const key of [STORAGE.installed, STORAGE.published]) {
+                    try { GM_addValueChangeListener(key, refreshSettings); } catch { /* Recheck on focus. */ }
+                }
+            }
+        }
+        refreshSettings();
+        checkLoader();
+    }
+
+    GM_registerMenuCommand('IMDb settings', openSettings);
     GM_registerMenuCommand('Check for shared-core updates now', globalThis.IMDB_RS_CONFIG.checkForUpdate);
 
     GM_registerMenuCommand('Show shared-core status', () => {
