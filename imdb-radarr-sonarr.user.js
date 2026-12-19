@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Shared Core)
 // @namespace    shared.imdb.radarr.sonarr
-// @version      5.8.7
+// @version      5.8.8
 // @description  Adds Radarr and Sonarr controls for canonical IMDb, TMDB, and TVDB titles using loader-provided endpoints.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -18,21 +18,21 @@
 (function () {
     'use strict';
 
-    const CORE_VERSION = '5.8.7';
+    const CORE_VERSION = '5.8.8';
     const INSTANCE_KEY = Symbol.for('shared.imdb.radarr.sonarr.instance');
     if (globalThis[INSTANCE_KEY]) return;
 
     // Existing loaders evaluate this core directly, bypassing @exclude metadata.
     // Mark an intentional no-op as initialized so they never restore an older,
     // active core on these sites. Do not touch the DOM or navigation APIs.
-    if (['x.com', 'twitter.com'].some(domain => isDomainOrSubdomain(location.hostname, domain))) {
+    const loaderConfig = globalThis.IMDB_RS_CONFIG;
+    const pageHostname = normalizeHostname(location.hostname);
+    const matchesDomain = domain => domain && (pageHostname === domain || pageHostname.endsWith('.' + domain));
+    if (['x.com', 'twitter.com'].some(matchesDomain) || (Array.isArray(loaderConfig?.excludedDomains)
+        && loaderConfig.excludedDomains.some(domain => matchesDomain(normalizeHostname(domain))))) {
         globalThis[INSTANCE_KEY] = Object.freeze({ version: CORE_VERSION, disabled: true });
         return;
     }
-
-    const loaderConfig = typeof globalThis.IMDB_RS_CONFIG === 'object' && globalThis.IMDB_RS_CONFIG
-        ? globalThis.IMDB_RS_CONFIG
-        : null;
 
     function normalizeBaseUrl(value, label) {
         const url = new URL(String(value || ''));
@@ -49,48 +49,31 @@
         return String(value || '').toLowerCase().replace(/^\.+|\.+$/g, '');
     }
 
-    function isDomainOrSubdomain(hostname, domain) {
-        const normalizedHostname = normalizeHostname(hostname);
-        const normalizedDomain = normalizeHostname(domain);
-        return Boolean(normalizedDomain)
-            && (normalizedHostname === normalizedDomain || normalizedHostname.endsWith(`.${normalizedDomain}`));
-    }
-
-    let config;
+    let baseUrls;
     try {
         if (!loaderConfig) throw new Error('Install this script through its configured loader.');
-        config = Object.freeze({
-            sonarrBaseUrl: normalizeBaseUrl(loaderConfig.sonarrBaseUrl, 'Sonarr URL'),
-            radarrBaseUrl: normalizeBaseUrl(loaderConfig.radarrBaseUrl, 'Radarr URL'),
-            ambiguousImdbBehavior: ['both', 'radarr', 'sonarr'].includes(loaderConfig.ambiguousImdbBehavior)
-                ? loaderConfig.ambiguousImdbBehavior
-                : 'both',
-            excludedDomains: Array.isArray(loaderConfig.excludedDomains)
-                ? loaderConfig.excludedDomains.map(normalizeHostname).filter(Boolean)
-                : []
-        });
+        baseUrls = {
+            tv: normalizeBaseUrl(loaderConfig.sonarrBaseUrl, 'Sonarr URL'),
+            movie: normalizeBaseUrl(loaderConfig.radarrBaseUrl, 'Radarr URL')
+        };
     } catch (error) {
         console.error('[IMDb to Radarr/Sonarr] Invalid loader configuration.', error);
         return;
     }
 
-    const pageHostname = normalizeHostname(location.hostname);
-    if (config.excludedDomains.some(domain => isDomainOrSubdomain(pageHostname, domain))) {
-        // A deliberate skip must not trigger rollback in an older loader.
-        globalThis[INSTANCE_KEY] = Object.freeze({ version: CORE_VERSION, disabled: true });
-        return;
-    }
-
-    const providerPage = isMediaProviderDomain(pageHostname);
-    // Inline controls only run off-provider, where title links include a provider host.
-    const LINK_SELECTOR = 'a[href*="imdb.com/title/"], a[href*="themoviedb.org/"], a[href*="thetvdb.com/"]';
-    const TITLE_HINTS = 'a[href*="wikipedia.org/wiki/"], a[href*="tv.apple.com/"]';
+    const services = ['movie', 'tv'];
+    const ambiguousTypes = loaderConfig.ambiguousImdbBehavior === 'sonarr' ? ['tv']
+        : loaderConfig.ambiguousImdbBehavior === 'radarr' ? ['movie'] : services;
+    const providerPage = ['imdb.com', 'themoviedb.org', 'thetvdb.com'].some(matchesDomain);
     const PEERS = 'a[href*="themoviedb.org/"], a[href*="thetvdb.com/"]';
+    const LINK_SELECTOR = 'a[href*="imdb.com/title/"], ' + PEERS;
+    const TITLE_HINTS = 'a[href*="wikipedia.org/wiki/"], a[href*="tv.apple.com/"]';
     const CONTROL_SELECTOR = '.mdblist-link-wrap[data-imdb-rs-control="true"]';
     const PAGE_CONTROL_ID = 'imdb-rs-page-control';
     const HEADING = 'h1, h2, h3, h4, [role="heading"]';
     const isGoogle = /(^|\.)google\.[a-z.]+$/.test(pageHostname);
-    const isDuckDuckGo = isDomainOrSubdomain(pageHostname, 'duckduckgo.com');
+    const isDuckDuckGo = matchesDomain('duckduckgo.com');
+    const isReddit = matchesDomain('reddit.com');
     const usePeers = isGoogle || isDuckDuckGo;
     const TV_PATTERNS = [
         /\btv\s+(?:mini[- ]?series|series|show)\b/i,
@@ -108,18 +91,8 @@
     // Safari userscript managers can expose DOM nodes through cross-realm
     // wrappers. Node-type and tag-name checks work across those boundaries,
     // while `instanceof Element` / `HTMLAnchorElement` may silently fail.
-    function isDocumentNode(value) {
-        return Boolean(value) && value.nodeType === 9;
-    }
-
-    function isElementNode(value) {
-        return Boolean(value) && value.nodeType === 1
-            && typeof value.querySelectorAll === 'function';
-    }
-
-    function isAnchorNode(value) {
-        return isElementNode(value) && String(value.tagName || '').toUpperCase() === 'A';
-    }
+    const isElementNode = node => node?.nodeType === 1;
+    const isAnchorNode = node => node?.localName === 'a';
 
     // Both placements use the same controls. Keep selectors scoped for inline results.
     const controlCSS = `
@@ -195,7 +168,7 @@
 
     function textWithoutControls(element) {
         if (!element) return '';
-        if (!element.querySelector?.(CONTROL_SELECTOR)) return String(element.textContent || element.innerText || '').trim();
+        if (!element.querySelector(CONTROL_SELECTOR)) return element.textContent.trim();
         // Walk text while skipping our controls; avoid cloning entire result cards.
         const walker = document.createTreeWalker(element, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
             acceptNode: node => node.nodeType === 3 ? NodeFilter.FILTER_ACCEPT
@@ -206,9 +179,10 @@
         return text.trim();
     }
 
-    function titleFromTVDBLink(link, slug) {
-        const heading = textWithoutControls(link.querySelector?.(HEADING));
-        const firstLine = (heading || textWithoutControls(link)).split(/\n/)[0]
+    function tvdbTitle(link, slug) {
+        const text = link === location ? textWithoutControls(document.querySelector('h1')) || document.title
+            : isAnchorNode(link) ? textWithoutControls(link.querySelector(HEADING)) || textWithoutControls(link) : '';
+        const firstLine = text.split(/\n/)[0]
             .replace(/\s*[-–—|]\s*thetvdb(?:\.com)?\s*$/i, '').trim();
         if (firstLine && !/^(?:https?:\/\/|(?:the)?tvdb(?:\.com)?(?:$|\s*(?:[›>]|movie id\b)))/i.test(firstLine)) {
             return firstLine;
@@ -216,53 +190,45 @@
         return /^\d+$/.test(slug) ? '' : decodeURIComponent(slug).replace(/[-_]+/g, ' ').trim();
     }
 
-    function searchParamCaseInsensitive(url, name) {
-        const expectedName = String(name).toLowerCase();
-        for (const [key, value] of url.searchParams) {
-            if (key.toLowerCase() === expectedName) return value;
-        }
-        return '';
-    }
-
-    function numericTVDBId(url, link, slug = '') {
-        return [
-            searchParamCaseInsensitive(url, 'id'),
-            searchParamCaseInsensitive(url, 'seriesid'),
-            link?.dataset?.tvdbId,
-            link?.dataset?.seriesId,
-            /^\d+$/.test(slug) ? slug : ''
-        ].find(value => /^\d+$/.test(String(value || ''))) || '';
+    // Only exact provider IDs can identify entries in the library index.
+    // A numeric TVDB movie path still uses a title search in Radarr.
+    function exactReference(source, id, type) {
+        const term = source + ':' + id;
+        return { source, id, type, term, libraryKey: term };
     }
 
     function extractMediaReference(link) {
         try {
-            const url = new URL(link.href, location.href);
-            const hostname = url.hostname.toLowerCase();
+            const url = new URL(link.href ?? link, location.href);
+            const hostname = url.hostname;
 
             if (/(^|\.)imdb\.com$/i.test(hostname)) {
                 const id = url.pathname.match(/^\/title\/(tt\d+)\/?$/i)?.[1];
-                return id ? { source: 'imdb', id, type: null, term: `imdb:${id}` } : null;
+                return id ? exactReference('imdb', id, null) : null;
             }
 
             if (/(^|\.)themoviedb\.org$/i.test(hostname)) {
                 const match = url.pathname.match(/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(movie|tv)\/(\d+)(?:-[^/]+)?\/?$/i);
                 if (!match) return null;
-                const type = match[1].toLowerCase() === 'tv' ? 'tv' : 'movie';
-                return { source: 'tmdb', id: match[2], type, term: `tmdb:${match[2]}` };
+                const type = match[1].toLowerCase();
+                return exactReference('tmdb', match[2], type);
             }
 
             if (/(^|\.)thetvdb\.com$/i.test(hostname)) {
                 const path = url.pathname.match(/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(movies|series)\/([^/?#]+)\/?$/i);
-                const legacyPath = /^(?:\/|\/index\.php)$/i.test(url.pathname)
-                    && searchParamCaseInsensitive(url, 'tab').toLowerCase() === 'series';
-                if (!path && !legacyPath) return null;
+                if (!path && !/^\/(?:index\.php)?$/i.test(url.pathname)) return null;
                 const slug = path?.[2] || '';
                 const type = path?.[1].toLowerCase() === 'movies' ? 'movie' : 'tv';
-                // Radarr needs a title even on numeric TVDB movie paths.
-                const id = type === 'tv' && numericTVDBId(url, link, slug);
-                if (id) return { source: 'tvdb', id: String(id), type, term: `tvdb:${id}` };
-                if (legacyPath) return null;
-                const title = titleFromTVDBLink(link, slug);
+                if (type === 'tv') {
+                    const params = Object.create(null);
+                    for (const [name, value] of url.searchParams) params[name.toLowerCase()] ??= value;
+                    if (!path && params.tab?.toLowerCase() !== 'series') return null;
+                    const id = [params.id, params.seriesid, link.dataset?.tvdbId, link.dataset?.seriesId, slug]
+                        .find(value => /^\d+$/.test(value));
+                    if (id) return exactReference('tvdb', id, type);
+                    if (!path) return null;
+                }
+                const title = tvdbTitle(link, slug);
                 return title ? { source: 'tvdb', id: slug, type, term: title } : null;
             }
 
@@ -272,59 +238,36 @@
         }
     }
 
-    function isMediaProviderDomain(hostname) {
-        return ['imdb.com', 'themoviedb.org', 'thetvdb.com']
-            .some(domain => isDomainOrSubdomain(hostname, domain));
-    }
-
-    function mediaTypeFromStructuredTypes(types) {
-        const normalized = new Set((Array.isArray(types) ? types : [types])
-            .flat(Infinity)
-            .map(value => String(value || '').toLowerCase()));
-        if (['tvseries', 'tvminiseries', 'tvseason', 'tvepisode']
-            .some(type => normalized.has(type))) return 'tv';
-        if (['movie', 'film', 'tvmovie'].some(type => normalized.has(type))) return 'movie';
-        return null;
-    }
-
-    function structuredDataTypes(root = document, href = location.href, current = extractMediaReference({ href })) {
-        if (current?.source !== 'imdb') return [];
+    function imdbMetadata(id) {
         const direct = [], matched = [];
         function imdbId(value) {
-            const identity = typeof value === 'string' ? value : value?.url || value?.['@id'];
-            if (typeof identity !== 'string') return null;
-            try {
-                const ref = extractMediaReference({ href: new URL(identity, href).href });
-                return ref?.source === 'imdb' ? ref.id : null;
-            } catch { return null; }
+            const href = typeof value === 'string' ? value : value?.url || value?.['@id'];
+            if (typeof href !== 'string') return null;
+            const ref = extractMediaReference(href);
+            return ref?.source === 'imdb' ? ref.id : null;
         }
         const inspect = (value, topLevel = false) => {
             if (!value || typeof value !== 'object') return;
             if (Array.isArray(value)) { value.forEach(item => inspect(item, topLevel)); return; }
-            const types = [value['@type']].flat().filter(Boolean);
-            if (mediaTypeFromStructuredTypes(types)) {
-                const record = { types, series: imdbId(value.partOfSeries) || imdbId(value.partOfSeason?.partOfSeries) };
-                if (imdbId(value) === current.id) matched.push(record);
+            const types = [value['@type']].flat(Infinity);
+            const child = types.some(type => /^tv(?:episode|season)$/i.test(type));
+            const tv = child || types.some(type => /^tv(?:mini)?series$/i.test(type));
+            if (tv || types.some(type => /^(?:movie|film|tvmovie)$/i.test(type))) {
+                const record = { type: tv ? 'tv' : 'movie', child };
+                if (child) record.series = imdbId(value.partOfSeries) || imdbId(value.partOfSeason?.partOfSeries);
+                if (imdbId(value) === id) matched.push(record);
                 else if (topLevel && !value.url && !value['@id']) direct.push(record);
             }
             if (value['@graph']) inspect(value['@graph'], false);
             if (value.mainEntity) inspect(value.mainEntity, true);
         };
-        for (const script of root.querySelectorAll?.('script[type="application/ld+json"]') || []) {
+        for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
             try { inspect(JSON.parse(script.textContent || ''), true); } catch { /* Incomplete hydration. */ }
         }
         return matched.length ? matched : direct;
     }
 
-    let providerCache = null;
-    let providerDirty = true;
-    function invalidateProvider() { providerDirty = true; }
-
-    function extractPageReference(href, title = '', structuredTypes = []) {
-        const reference = extractMediaReference({ href, textContent: title });
-        if (!reference || reference.source !== 'imdb') return reference;
-        return { ...reference, type: mediaTypeFromStructuredTypes(structuredTypes) };
-    }
+    let providerCache;
 
     // Only cache provider metadata. Guesses, title strings and library membership stay transient.
     const knownTypes = new Map();
@@ -338,22 +281,20 @@
     }
 
     function currentPageReference() {
-        if (!providerDirty && providerCache?.href === location.href) return providerCache.reference;
-        const title = textWithoutControls(document.querySelector?.('h1')) || document.title || '';
-        let reference = extractPageReference(location.href, title);
+        if (providerCache?.href === location.href) return providerCache.reference;
+        let reference = extractMediaReference(location);
         if (reference?.source === 'imdb') {
-            const records = structuredDataTypes(document, location.href, reference);
-            const types = new Set(records.map(record => mediaTypeFromStructuredTypes(record.types)));
-            const child = records.find(record => record.types.some(t => /^tv(?:episode|season)$/i.test(t)));
+            const records = imdbMetadata(reference.id);
+            const child = records.find(record => record.child);
             if (child) {
                 // An episode's IMDb ID cannot identify the whole series in Sonarr.
                 reference = child.series && child.series !== reference.id
-                    ? { source: 'imdb', id: child.series, term: `imdb:${child.series}`, type: 'tv', parent: true }
+                    ? { ...exactReference('imdb', child.series, 'tv'), parent: true }
                     : null;
-            } else if (types.size === 1) {
-                reference.type = [...types][0];
-            } else if (!types.size) {
+            } else if (!records.length) {
                 reference.hint = titleType(document.title);
+            } else if (records.every(record => record.type === records[0].type)) {
+                reference.type = records[0].type;
             }
             if (reference?.type && reference.type !== knownType(reference.id)) {
                 knownTypes.set(reference.id, reference.type);
@@ -361,12 +302,7 @@
             }
         }
         providerCache = { href: location.href, reference };
-        providerDirty = false;
         return reference;
-    }
-
-    function hasTVEvidence(text) {
-        return TV_PATTERNS.some(pattern => pattern.test(text || ''));
     }
 
     function findResultContainer(link) {
@@ -378,28 +314,29 @@
             return null;
         }
         if (isDuckDuckGo) return link.closest('[data-testid="result"], article, .result');
-        if (isDomainOrSubdomain(pageHostname, 'reddit.com')) {
+        if (isReddit) {
             return link.closest('shreddit-post, article, div[data-testid="post-container"], div[data-click-id="text"]');
         }
         return link.closest('article, li, [role="article"], [role="listitem"]') || link.parentElement;
     }
 
     function titleType(text) {
+        if (!text) return null;
         if (/\b(?:tv\s+movie|feature film|motion picture)\b|[([]\s*(?:\d{4}\s+)?(?:movie|film|filme|pel[ií]cula)\b/iu.test(text)) return 'movie';
-        return hasTVEvidence(text) ? 'tv' : null;
+        return TV_PATTERNS.some(pattern => pattern.test(text)) ? 'tv' : null;
     }
 
     function typeForLink(link, container) {
         const heading = link.querySelector(HEADING);
         const local = titleType(textWithoutControls(heading))
-            || titleType(link.getAttribute('aria-label') || '') || titleType(link.title)
-            || titleType(textWithoutControls(link));
+            || titleType(link.getAttribute('aria-label')) || titleType(link.title)
+            || (heading && link.firstChild === heading && !heading.nextSibling ? null : titleType(textWithoutControls(link)));
         if (local) return local;
         // Only consider labels attached to this title, never a plot synopsis or another title.
-        if (container.querySelectorAll(LINK_SELECTOR).length !== 1) return null;
+        if (!container) return null;
         const schema = link.getAttribute('itemtype') || container.getAttribute('itemtype') || '';
         const kind = schema.match(/^https?:\/\/schema\.org\/(Movie|TVSeries|TVMiniSeries)\/?$/i)?.[1];
-        if (kind) return mediaTypeFromStructuredTypes(kind);
+        if (kind) return kind.toLowerCase() === 'movie' ? 'movie' : 'tv';
         for (const node of container.childNodes) {
             if (node === link || node.contains(link) || node.matches?.(CONTROL_SELECTOR)) continue;
             const label = node.textContent?.trim();
@@ -409,12 +346,6 @@
             if (match) return titleType(`(${match[1]})`);
         }
         return null;
-    }
-
-    function ambiguousTypes(ambiguousBehavior) {
-        if (ambiguousBehavior === 'sonarr') return ['tv'];
-        if (ambiguousBehavior === 'radarr') return ['movie'];
-        return ['movie', 'tv'];
     }
 
     function normalizeComparableTitle(value) {
@@ -428,33 +359,19 @@
     }
 
     function comparableTitleForLink(link) {
-        return normalizeComparableTitle(textWithoutControls(link.querySelector?.(HEADING) || link));
+        return normalizeComparableTitle(textWithoutControls(link.querySelector(HEADING) || link));
     }
 
-    function buildExplicitPeerIndex(links = document.querySelectorAll(LINK_SELECTOR)) {
-        const index = new Map();
-        for (const candidate of links) {
-            if (!isAnchorNode(candidate) || (candidate.matches && !candidate.matches(PEERS))) continue;
-            const reference = extractMediaReference(candidate);
-            if (!reference?.type) continue;
-            const title = comparableTitleForLink(candidate);
-            if (!title || /^\d{4}$/.test(title)) continue;
-            if (!index.has(title)) index.set(title, new Set());
-            index.get(title).add(reference.type);
-        }
-        return index;
-    }
-
-    function resolveTypes(reference, link, container, peerIndex) {
-        if (reference.type) return { types: [reference.type], check: [reference.type] };
+    function resolveTypes(reference, link, container) {
+        if (reference.type) return { types: [reference.type] };
         const known = knownType(reference.id);
-        if (known) return { types: [known], check: [known], reason: 'Confirmed on IMDb' };
+        if (known) return { types: [known], reason: 'Confirmed on IMDb' };
         const explicit = reference.hint || (link && typeForLink(link, container));
-        if (explicit) return { types: [explicit], check: [explicit], reason: 'Type in the title or its label' };
-        const peers = link && peerIndex?.get(comparableTitleForLink(link));
+        if (explicit) return { types: [explicit], reason: 'Type in the title or its label' };
+        const peers = link && peerIndexCache?.size && peerIndexCache.get(comparableTitleForLink(link));
         // A peer is only a hint. Check both cached libraries for an exact IMDb match.
         if (peers?.size === 1) return { types: [...peers], check: services, reason: 'Matching result title · check the year' };
-        return { types: ambiguousTypes(config.ambiguousImdbBehavior), check: services, reason: 'Type uncertain · choose movie or series' };
+        return { types: ambiguousTypes, check: services, reason: 'Type uncertain · choose movie or series' };
     }
 
     function linkPlacementScore(link) {
@@ -471,27 +388,19 @@
         return `${reference.source}:${reference.id}:${reference.type || 'unknown'}`;
     }
 
-    function controlSignature(key, reference, types) {
-        return JSON.stringify({ key, term: reference.term, types });
-    }
-
     const knownContainers = new WeakSet();
 
     // A placement check and its search scope often inspect the same header.
     let flipCache;
     function isVerticallyFlipped(element) {
-        if (!flipCache) return readFlip(element);
         if (!flipCache.has(element)) flipCache.set(element, readFlip(element));
         return flipCache.get(element);
     }
 
     function readFlip(element) {
-        if (!element) return false;
         let transform = element.style?.transform || '';
         try {
-            if (typeof globalThis.getComputedStyle === 'function') {
-                transform = globalThis.getComputedStyle(element).transform || transform;
-            }
+            transform = globalThis.getComputedStyle(element).transform || transform;
         } catch {
             // Cross-realm DOM wrappers can reject computed-style inspection.
         }
@@ -503,7 +412,7 @@
     }
 
     function findPlacementTarget(link, container) {
-        if (isGoogle && link.querySelector?.(HEADING)) {
+        if (isGoogle && link.querySelector(HEADING)) {
             // Google currently flips part of each organic-result header to
             // reorder the site line and title, then overlays its three-dot menu
             // on that same block. Inserting beside the link inherits the flip
@@ -532,8 +441,7 @@
         return container;
     }
 
-    function isCurrentPlacement(wrapper, link, container) {
-        const target = findPlacementTarget(link, container);
+    function isCurrentPlacement(wrapper, target) {
         if (wrapper.previousElementSibling === target) return true;
         // Google inserts temporary hover/menu siblings between a result link
         // and our control. Treat the placement as stable while both remain in
@@ -544,13 +452,13 @@
             && Boolean(target.compareDocumentPosition?.(wrapper) & 4);
     }
 
-    function createResultControl(reference, link, container) {
+    function createResultControl(key, target) {
         addStyles();
         const wrapper = document.createElement('span');
         wrapper.className = 'mdblist-link-wrap';
         wrapper.dataset.imdbRsControl = 'true';
-        wrapper.dataset.mediaKey = referenceKey(reference);
-        findPlacementTarget(link, container).insertAdjacentElement('afterend', wrapper);
+        wrapper.dataset.mediaKey = key;
+        target.insertAdjacentElement('afterend', wrapper);
         return wrapper;
     }
 
@@ -559,13 +467,14 @@
     let libraryGeneration = 0;
     const controls = new Map();
 
-    function indexLibraryItems(rows = []) {
+    function indexLibraryItems(rows) {
         const items = new Map();
         for (const row of rows) {
             for (const source of ['imdb', 'tmdb', 'tvdb']) {
                 const id = row[source + 'Id'];
-                const key = `${source}:${id}`;
-                if (id && !items.has(key)) items.set(key, row);
+                if (!id) continue;
+                const key = source + ':' + id;
+                if (!items.has(key)) items.set(key, row);
             }
         }
         return items;
@@ -573,15 +482,9 @@
 
     const serviceNames = { movie: 'Radarr', tv: 'Sonarr' };
     const providerNames = { imdb: 'IMDb', tmdb: 'TMDB', tvdb: 'TVDB', search: 'Title search' };
-    const services = ['movie', 'tv'];
-    function exactId(reference) {
-        if (reference.source === 'imdb') return true;
-        const numericId = reference.source === 'tmdb' || (reference.source === 'tvdb' && reference.type === 'tv');
-        return numericId && /^\d+$/.test(reference.id);
-    }
 
     function match(reference, type) {
-        return exactId(reference) && librarySnapshots.get(type)?.items?.get(`${reference.source}:${reference.id}`);
+        return reference.libraryKey && librarySnapshots.get(type)?.items?.get(reference.libraryKey);
     }
 
     function decision({ reference, types, reason }) {
@@ -596,10 +499,10 @@
         const item = match(reference, type);
         const service = serviceNames[type];
         const state = librarySnapshots.get(type)?.state;
-        const label = item ? `✓ In ${service}` : pageLevel ? `${exactId(reference) ? 'Add to' : 'Search'} ${service}` : service;
+        const label = item ? `✓ In ${service}` : pageLevel ? `${reference.libraryKey ? 'Add to' : 'Search'} ${service}` : service;
         let status;
         if (item) status = `${item.monitored ? 'Monitored' : 'Unmonitored'} · ${item.hasFile ? 'Files available' : 'No files yet'}`;
-        else if (!exactId(reference)) status = 'Title search · Library status needs an exact ID';
+        else if (!reference.libraryKey) status = 'Title search · Library status needs an exact ID';
         else if (state === 'ready') status = 'Not in library';
         else if (state === 'unavailable') status = 'Library status unavailable';
         else if (state === 'unconfigured' || !loaderConfig.readLibrary) status = 'Library status not configured';
@@ -610,7 +513,7 @@
     }
 
     function openTitle(reference, type) {
-        const base = type === 'tv' ? config.sonarrBaseUrl : config.radarrBaseUrl;
+        const base = baseUrls[type];
         const item = match(reference, type);
         const destination = item?.titleSlug
             ? `${base}/${type === 'tv' ? 'series' : 'movie'}/${encodeURIComponent(item.titleSlug)}`
@@ -627,7 +530,7 @@
         button.addEventListener('click', event => {
             event.preventDefault();
             event.stopPropagation();
-            handler(button);
+            handler();
         });
         return button;
     }
@@ -646,7 +549,7 @@
     function renderControl(group) {
         const { root, reference, pageLevel, more } = group;
         const { types, reason } = decision(group);
-        const previous = [...root.children].filter(child => child !== more && child.matches('.mdblist-btn'));
+        const previous = [...root.children].filter(child => child.matches('.mdblist-btn'));
         // Keep focused controls alive through late metadata and library responses.
         const active = root.getRootNode().activeElement;
         const keep = new Set();
@@ -684,7 +587,7 @@
             details.dialog.close();
         }
         const changedHeading = isGoogle && !pageLevel && group.heading !== routing.heading;
-        Object.assign(group, { reference, ...routing });
+        Object.assign(group, { reference, ...routing, check: routing.check || routing.types });
         if (changedHeading) group.searchTitle = group.heading && searchHeading(group);
         group.needsHint = !pageLevel && group.types.length === 2 && Boolean(group.searchTitle);
         if (group.needsHint) {
@@ -701,20 +604,25 @@
         return details?.group === group && !group.reference.type ? services : group.check;
     }
 
-    function refreshLibraryStatus(force = false) {
-        const types = new Set();
+    function* liveControls() {
         for (const [root, group] of controls) {
-            if (!root.isConnected) {
+            if (root.isConnected) yield group;
+            else {
                 if (details?.group === group) details.dialog.close();
                 controls.delete(root);
-                continue;
             }
-            if (force) renderControl(group);
-            if (!exactId(group.reference)) continue;
+        }
+    }
+
+    function refreshLibraryStatus(force = false) {
+        const types = new Set();
+        const enabled = typeof loaderConfig.readLibrary === 'function';
+        for (const group of liveControls()) {
+            if (force && group.root !== shortcut?.root) renderControl(group);
+            if (!enabled || !group.reference.libraryKey) continue;
             for (const type of servicesToCheck(group)) types.add(type);
         }
         if (force) reconcileLibraryShortcut();
-        if (typeof loaderConfig.readLibrary !== 'function') return;
         for (const type of types) {
             if (libraryInFlight.has(type)) continue;
             const snapshot = librarySnapshots.get(type);
@@ -735,13 +643,12 @@
                     at: ready && Number.isFinite(result.at) ? result.at : Date.now(),
                     items: ready ? indexLibraryItems(result.rows) : null
                 });
-                for (const [root, group] of controls) {
-                    if (!root.isConnected) {
-                        if (details?.group === group) details.dialog.close();
-                        controls.delete(root);
-                    } else if (servicesToCheck(group).includes(type)
+                for (const group of liveControls()) {
+                    // The shortcut is rendered once below, after its inline owner.
+                    if (group.root === shortcut?.root) continue;
+                    if (servicesToCheck(group).includes(type)
                         || (group.reference.source === 'imdb' && (match(group.reference, type)
-                            || previous?.has('imdb:' + group.reference.id)))) renderControl(group);
+                            || previous?.has(group.reference.libraryKey)))) renderControl(group);
                 }
                 reconcileLibraryShortcut();
             });
@@ -814,21 +721,17 @@
         }
         const footer = append(dialog, 'footer');
         append(footer, 'span', `Core ${CORE_VERSION}`);
-        if (loaderConfig.configureLibrary && ['127.0.0.1', 'localhost', '[::1]'].includes(pageHostname)) {
-            append(footer, 'button', 'Configure library status').onclick = e => {
-                if (e.isTrusted) loaderConfig.configureLibrary();
+        function option(label, action) {
+            if (!action) return;
+            append(footer, 'button', label).onclick = event => {
+                if (event.isTrusted) action.call(loaderConfig);
             };
         }
-        if (loaderConfig.refreshLibrary && exactId(reference)) {
-            append(footer, 'button', 'Refresh status').onclick = e => {
-                if (e.isTrusted) loaderConfig.refreshLibrary();
-            };
+        if (['127.0.0.1', 'localhost', '[::1]'].includes(pageHostname)) {
+            option('Configure library status', loaderConfig.configureLibrary);
         }
-        if (loaderConfig.checkForUpdate) {
-            append(footer, 'button', 'Check for updates').onclick = e => {
-                if (e.isTrusted) loaderConfig.checkForUpdate();
-            };
-        }
+        if (reference.libraryKey) option('Refresh status', loaderConfig.refreshLibrary);
+        option('Check for updates', loaderConfig.checkForUpdate);
         shadow.append(style, dialog);
         document.documentElement.appendChild(host);
         details = { group, dialog, rows, reason };
@@ -868,7 +771,6 @@
         if (search) {
             // Leave the Google profile, search and settings buttons accessible.
             host.style.setProperty('top', 'calc(88px + env(safe-area-inset-top))', 'important');
-            host.dataset.google = 'true';
             style.textContent += `
                 :host { color-scheme:light dark !important; border-radius:18px !important;
                     background:Canvas !important; border:1px solid #8885 !important;
@@ -911,11 +813,16 @@
         const host = existing || createProviderPageControl();
         const control = host.shadowRoot?.querySelector('.imdb-rs-actions');
         if (!control) return;
+        const prior = controls.get(control);
+        if (prior?.reference === reference) return;
         const routing = resolveTypes(reference);
-        const signature = controlSignature(referenceKey(reference), reference, routing.types);
-        if (host.dataset.signature === signature) return;
+        const signature = JSON.stringify([referenceKey(reference), reference.term, routing.types]);
+        if (prior?.signature === signature) {
+            prior.reference = reference;
+            return;
+        }
         if (details?.group.root === control) details.dialog.close();
-        host.dataset.signature = signature;
+        routing.signature = signature;
         configureControl(control, reference, routing, true);
     }
 
@@ -950,7 +857,6 @@
     }
 
     function matchesTitleWords(name, term) {
-        if (name === term) return true;
         if (term.length < 5 || term.length > name.length) return false;
         if ((' ' + name + ' ').includes(' ' + term + ' ')) return true;
         // A title followed by the performer's first name can appear in the
@@ -969,14 +875,14 @@
         const { reference } = group;
         const { types } = decision(group);
         if (!group.searchTitle) {
-            const title = exactId(reference) ? providerNames[reference.source] + ' · ' + reference.id : reference.term;
+            const title = reference.libraryKey ? providerNames[reference.source] + ' · ' + reference.id : reference.term;
             return { group, types, title, rank: -1 };
         }
         const { title, name, year } = group.searchTitle;
         const dated = year && intent.words !== name && matchesSearchTitle(intent.words, name, year);
         const wanted = dated ? year : intent.words === name ? null : intent.words.match(/\b(?:19|20)\d{2}\b/)?.[0];
         const term = dated ? name : wanted ? intent.words.replace(wanted, '').trim().replace(/ +/g, ' ') : intent.words;
-        const item = types.some(type => match(reference, type));
+        const item = year && types.length === 1 && match(reference, types[0]);
         // Prefer a complete title, then reordered words or a title with an extra actor name.
         let rank = term === name ? 12 : matchesTitleWords(name, term) ? 8
             : (' ' + term + ' ').includes(' ' + name + ' ') ? 4 + name.length / term.length : 0;
@@ -994,7 +900,7 @@
             path = decodeURIComponent(url.pathname);
         } catch { return null; }
         if (!/^https?:$/.test(url.protocol)) return null;
-        if (isDomainOrSubdomain(url.hostname, 'wikipedia.org')) {
+        if (/(^|\.)wikipedia\.org$/.test(normalizeHostname(url.hostname))) {
             const page = path.replace(/_/g, ' ').match(/^\/wiki\/([^/]+?) \((?:((?:19|20)\d{2}) )?(TV series|television series|TV miniseries|film)\)$/i);
             if (page) return { title: page[1], year: page[2], type: page[3].toLowerCase() === 'film' ? 'movie' : 'tv' };
         } else if (url.hostname === 'tv.apple.com') {
@@ -1033,7 +939,7 @@
                     const typed = typedTitle(node);
                     if (typed) hints.push({ ...typed, name: normalizeComparableTitle(typed.title) });
                 } else {
-                    const type = titleType(node.getAttribute('aria-label') || '');
+                    const type = titleType(node.getAttribute('aria-label'));
                     const ref = type && extractMediaReference(node);
                     if (ref?.source === 'imdb') hints.push({ id: ref.id, type });
                 }
@@ -1094,7 +1000,7 @@
         if (!hint) return null;
         const title = words === hint.name ? hint.title : `${hint.title} (${hint.year})`;
         const reference = { source: 'search', id: hint.title, type, term: hint.title };
-        return { title, group: { reference, types: [type], check: [], reason: 'Title and type match your Google search' } };
+        return { title, group: { reference, types: [type], reason: 'Title and type match your Google search' } };
     }
 
     let shortcut, dismissedQuery;
@@ -1196,76 +1102,61 @@
     }
 
     function linksInContainer(container) {
-        const links = [];
-        if (container.matches?.(LINK_SELECTOR)) links.push(container);
-        links.push(...container.querySelectorAll(LINK_SELECTOR));
-        return links;
+        const links = container.querySelectorAll(LINK_SELECTOR);
+        return container.matches?.(LINK_SELECTOR) ? [container, ...links] : links;
     }
 
-    function reconcileContainer(container, peerIndex, googleOwners) {
-        if (!isElementNode(container) || !container.isConnected) return;
+    function reconcileContainer(container, peerRefs, googleOwners) {
+        if (!container.isConnected) return;
         knownContainers.add(container);
-
+        const links = linksInContainer(container);
         const groups = new Map();
-        for (const link of linksInContainer(container)) {
-            if (!isAnchorNode(link)) continue;
-            const reference = extractMediaReference(link);
+        for (const link of links) {
+            const reference = peerRefs?.has(link) ? peerRefs.get(link) : extractMediaReference(link);
             if (!reference) continue;
             const key = referenceKey(reference);
-            if (!groups.has(key)) groups.set(key, []);
-            groups.get(key).push({ link, reference });
-        }
-
-        // A transformed Google header can force controls outside the result
-        // container, so controlSearchScope may cover several neighboring cards.
-        // Keep each control owned by the container that created it; otherwise
-        // duplicate links for the same title repeatedly steal and relocate one
-        // another's button as Google updates or hovers those cards.
-        const managedControls = Array.from(controlSearchScope(container).querySelectorAll(CONTROL_SELECTOR))
-            .filter(wrapper => {
-                const state = controls.get(wrapper);
-                return state ? state.container === container : container.contains(wrapper);
-            });
-        const controlsByKey = new Map();
-        for (const wrapper of managedControls) {
-            const key = wrapper.dataset.mediaKey || '';
-            if (!controlsByKey.has(key)) controlsByKey.set(key, []);
-            controlsByKey.get(key).push(wrapper);
-        }
-
-        for (const wrapper of managedControls) {
-            if (!groups.has(wrapper.dataset.mediaKey || '')) wrapper.remove();
-        }
-
-        for (const [key, candidates] of groups) {
-            const preferred = candidates.reduce((best, candidate) =>
-                linkPlacementScore(candidate.link) > linkPlacementScore(best.link) ? candidate : best
-            );
-            const routing = resolveTypes(preferred.reference, preferred.link, container, peerIndex);
-            const existing = controlsByKey.get(key) || [];
-            let current = existing.find(wrapper => controls.has(wrapper) &&
-                isCurrentPlacement(wrapper, preferred.link, container));
-            for (const wrapper of existing) {
-                if (wrapper !== current) wrapper.remove();
+            const best = groups.get(key);
+            if (!best) groups.set(key, { link, reference });
+            else {
+                const score = linkPlacementScore(link);
+                best.score ??= linkPlacementScore(best.link);
+                if (score > best.score) groups.set(key, { link, reference, score });
             }
+        }
+
+        // Flipped Google headers can put a control outside its own card.
+        // Keep only the correctly placed control belonging to this container.
+        for (const wrapper of controlSearchScope(container).querySelectorAll(CONTROL_SELECTOR)) {
+            const state = controls.get(wrapper);
+            if (state ? state.container !== container : !container.contains(wrapper)) continue;
+            const best = groups.get(wrapper.dataset.mediaKey);
+            if (state && best && !best.wrapper) {
+                best.target ??= findPlacementTarget(best.link, container);
+                if (isCurrentPlacement(wrapper, best.target)) {
+                    best.wrapper = wrapper;
+                    continue;
+                }
+            }
+            wrapper.remove();
+        }
+
+        for (const [key, { link, reference, score, wrapper, target }] of groups) {
             const other = googleOwners?.get(key);
-            if (!current && other?.isConnected && controls.get(other)?.container !== container) {
+            if (!wrapper && other?.isConnected && controls.get(other)?.container !== container) {
+                // Prefer title results over AI citations, preserving equal-ranked owners on hover.
                 const owner = controls.get(other)?.owner;
-                // AI Overview citations can precede the real title result.
-                // Let the stronger result claim the one control, but keep
-                // equal-ranked owners stable across rescans and hover updates.
-                if (owner?.isConnected && linkPlacementScore(preferred.link) <= linkPlacementScore(owner)) continue;
+                if (owner?.isConnected && (score ?? linkPlacementScore(link)) <= linkPlacementScore(owner)) continue;
                 other.remove();
             }
-            if (!current) current = createResultControl(preferred.reference, preferred.link, container);
-            routing.owner = preferred.link;
+            const routing = resolveTypes(reference, link, links.length === 1 ? container : null);
+            routing.owner = link;
             routing.container = container;
             if (isGoogle) {
-                const link = preferred.link;
                 const heading = link.querySelector(HEADING) || link.closest(HEADING);
                 routing.heading = textWithoutControls(heading || link).slice(0, 160);
             }
-            configureControl(current, preferred.reference, routing);
+            const current = wrapper || createResultControl(key, target || findPlacementTarget(link, container));
+            configureControl(current, reference, routing);
             googleOwners?.set(key, current);
         }
     }
@@ -1276,17 +1167,7 @@
         }
     }
 
-    function collectContainers(root, containers, links = linksInContainer(root)) {
-        const known = knownContainer(root);
-        if (known) containers.add(known);
-        for (const link of links) {
-            if (!isAnchorNode(link)) continue;
-            const container = findResultContainer(link);
-            if (container) containers.add(container);
-        }
-    }
-
-    let peerIndexCache = null;
+    let peerIndexCache;
     let peerIndexDirty = true;
     function processRoots(roots) {
         if (providerPage) {
@@ -1295,18 +1176,31 @@
             return;
         }
         const containers = new Set();
-        if (usePeers && peerIndexDirty) {
-            // Share the candidate scan, including when the last peer was removed.
-            const links = document.querySelectorAll(LINK_SELECTOR);
-            peerIndexCache = buildExplicitPeerIndex(links);
+        const rebuild = usePeers && peerIndexDirty;
+        // Reuse parsed provider links only within this batch. Later mutations
+        // may change titles or IDs without replacing the anchor.
+        const peerRefs = rebuild ? new Map() : null;
+        if (rebuild) {
+            peerIndexCache = new Map();
             peerIndexDirty = false;
-            collectContainers(document, containers, links);
-            for (const root of roots) {
-                const known = knownContainer(root);
-                if (known) containers.add(known);
+        }
+        for (const root of roots) {
+            const known = knownContainer(root);
+            if (known) containers.add(known);
+        }
+        for (const root of rebuild ? [document] : roots) {
+            for (const link of linksInContainer(root)) {
+                const container = findResultContainer(link);
+                if (container) containers.add(container);
+                if (!rebuild || !link.matches(PEERS)) continue;
+                const reference = extractMediaReference(link);
+                peerRefs.set(link, reference);
+                if (!reference?.type) continue;
+                const title = comparableTitleForLink(link);
+                if (!title || /^\d{4}$/.test(title)) continue;
+                if (!peerIndexCache.has(title)) peerIndexCache.set(title, new Set());
+                peerIndexCache.get(title).add(reference.type);
             }
-        } else {
-            for (const root of roots) collectContainers(root, containers);
         }
         if (isGoogle && googleHints === null && controls.size) {
             for (const group of controls.values()) {
@@ -1328,7 +1222,7 @@
         }
         if (isGoogle) flipCache = new WeakMap();
         try {
-            for (const container of containers) reconcileContainer(container, peerIndexCache, googleOwners);
+            for (const container of containers) reconcileContainer(container, peerRefs, googleOwners);
         } finally {
             flipCache = null;
         }
@@ -1337,29 +1231,23 @@
     }
 
     let queuedRoots = new Set();
-    let flushScheduled = false;
-
     function flushQueuedRoots() {
-        flushScheduled = false;
-        const roots = Array.from(queuedRoots).filter(root =>
-            isDocumentNode(root) || (isElementNode(root) && root.isConnected)
-        );
         const queued = queuedRoots;
         queuedRoots = new Set();
-        const outermostRoots = roots.filter(root => {
+        processRoots([...queued].filter(root => {
+            if (!root.isConnected) return false;
             for (let parent = root.parentNode; parent; parent = parent.parentNode) {
                 if (queued.has(parent)) return false;
             }
             return true;
-        });
-        processRoots(outermostRoots);
+        }));
     }
 
     function queueRoot(root) {
-        if (!(isDocumentNode(root) || isElementNode(root))) return;
+        if (root?.nodeType !== 9 && !isElementNode(root)) return;
+        const pending = queuedRoots.size;
         queuedRoots.add(root);
-        if (flushScheduled) return;
-        flushScheduled = true;
+        if (pending) return;
         if (typeof requestAnimationFrame === 'function') {
             requestAnimationFrame(flushQueuedRoots);
         } else {
@@ -1367,13 +1255,10 @@
         }
     }
 
-    function queueContainingKnownContainer(element) {
-        queueRoot(knownContainer(element));
-    }
-
+    const OWNED = `${CONTROL_SELECTOR}, #${PAGE_CONTROL_ID}, #mdblist-userscript-styles, #imdb-rs-details`;
     function isOwnedNode(node) {
         const element = isElementNode(node) ? node : node?.parentElement;
-        return Boolean(element?.closest?.(`${CONTROL_SELECTOR}, #${PAGE_CONTROL_ID}, #mdblist-userscript-styles, #imdb-rs-details`));
+        return Boolean(element?.closest(OWNED));
     }
 
     const PROVIDER_METADATA = 'h1, title, script[type="application/ld+json"]';
@@ -1385,7 +1270,7 @@
         for (const mutation of mutations) {
             if (isOwnedNode(mutation.target)) continue;
             const changed = mutation.type === 'childList' ? [...mutation.addedNodes, ...mutation.removedNodes] : [];
-            if (mutation.type === 'childList' && changed.length && changed.every(isOwnedNode)) {
+            if (changed.length && changed.every(isOwnedNode)) {
                 // If Google removes the panel, its owner would remain hidden.
                 if (shortcut && !shortcut.host.isConnected) queueRoot(document);
                 continue;
@@ -1395,14 +1280,14 @@
                 if (location.href !== providerCache?.href || target?.closest?.(PROVIDER_METADATA)
                     || (mutation.attributeName === 'type' && target?.tagName === 'SCRIPT')
                     || changed.some(node => touchesSelector(node, PROVIDER_METADATA))) {
-                    invalidateProvider();
+                    providerCache = null;
                     queueRoot(document);
                 }
                 continue;
             }
             if (mutation.type === 'attributes') {
                 if (mutation.attributeName === 'itemtype') {
-                    queueContainingKnownContainer(target);
+                    queueRoot(knownContainer(target));
                     continue;
                 }
                 if (!isAnchorNode(target)) continue;
@@ -1420,13 +1305,13 @@
                     // A reused card can surrender ownership even when the replacement
                     // is also a media link. Ignore tracking-only URL changes.
                     if (isGoogle && wasMedia) {
-                        const old = extractMediaReference({ href: mutation.oldValue });
+                        const old = extractMediaReference(mutation.oldValue);
                         const next = extractMediaReference(target);
                         if (!old || !next || referenceKey(old) !== referenceKey(next)) queueRoot(document);
                     }
                 }
                 queueRoot(target);
-                queueContainingKnownContainer(target);
+                queueRoot(knownContainer(target));
                 continue;
             }
             const heading = target?.closest?.(HEADING);
@@ -1447,28 +1332,8 @@
             if (isGoogle && mutation.removedNodes.length && [...mutation.removedNodes].some(node => touchesSelector(node, LINK_SELECTOR))) {
                 queueRoot(document);
             }
-            queueContainingKnownContainer(target);
+            queueRoot(knownContainer(target));
         }
-    }
-
-    if (loaderConfig.testMode === true
-        && globalThis.__IMDB_RS_TEST_HOOK__
-        && typeof globalThis.__IMDB_RS_TEST_HOOK__ === 'object') {
-        Object.assign(globalThis.__IMDB_RS_TEST_HOOK__, {
-            buildExplicitPeerIndex,
-            controlSignature,
-            extractPageReference,
-            extractMediaReference,
-            findPlacementTarget,
-            controlSearchScope,
-            isAnchorNode,
-            isDocumentNode,
-            isElementNode,
-            isMediaProviderDomain,
-            normalizeComparableTitle,
-            ambiguousTypes
-        });
-        return;
     }
 
     processRoots([document]);
@@ -1484,7 +1349,7 @@
         queueRoot(document);
     };
     const navigate = () => {
-        invalidateProvider();
+        providerCache = null;
         googleHints = null;
         peerIndexDirty = true;
         queueRoot(document);
@@ -1510,8 +1375,7 @@
         if (!document.hidden) reconcilePage();
     });
 
-    const observer = new MutationObserver(handleMutations);
-    observer.observe(document.documentElement, {
+    new MutationObserver(handleMutations).observe(document.documentElement, {
         attributes: true,
         attributeFilter: providerPage ? ['type'] : ['href', 'aria-label', 'title', 'itemtype'],
         attributeOldValue: !providerPage,
@@ -1519,7 +1383,7 @@
         childList: true,
         subtree: true
     });
-    globalThis[INSTANCE_KEY] = Object.freeze({ observer, version: CORE_VERSION, refreshLibraryStatus() {
+    globalThis[INSTANCE_KEY] = Object.freeze({ version: CORE_VERSION, refreshLibraryStatus() {
         // Detach older reads; their completion must not publish or clear newer work.
         libraryGeneration++;
         librarySnapshots.clear();

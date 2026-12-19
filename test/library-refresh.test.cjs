@@ -1,24 +1,22 @@
-const { JSDOM } = require('jsdom');
+const { source: core, page, destination } = require('../test-support/dom.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const core = fs.readFileSync(path.join(__dirname, '..', 'imdb-radarr-sonarr.user.js'), 'utf8');
 const loader = fs.readFileSync(path.join(__dirname, '..', 'imdb-radarr-sonarr-loader.user.js'), 'utf8');
 const services = { movie: 'Radarr', tv: 'Sonarr' };
+const types = Object.keys(services);
 const cacheKey = type => `imdbRs.library.${type}.cache.v2`;
 const rows = (type, id) => [{ id, tmdbId: type === 'movie' ? 77 : 88, titleSlug: `${type}-${id}` }];
 
 // Exercise the real menu, loader, core, and DOM with an explicit response order
 // and clock. No API server, private credentials, or wall-clock sleeps are needed.
-function setup(t, types = ['movie', 'tv'], sharedStorage) {
-    const html = types.map(type => `<article id="${type}"><a href="https://www.themoviedb.org/${type}/${type === 'movie' ? 77 : 88}">${type}</a></article>`).join('');
-    const dom = new JSDOM(html, { url: 'https://catalog.example.org/', runScripts: 'outside-only' });
-    const w = dom.window;
-    t.after(() => { w[Symbol.for('shared.imdb.radarr.sonarr.instance')]?.observer?.disconnect(); w.close(); });
+function setup(t, displayed = types, sharedStorage) {
+    const html = displayed.map(type => `<article id="${type}"><a href="https://www.themoviedb.org/${type}/${type === 'movie' ? 77 : 88}">${type}</a></article>`).join('');
+    const { w, settle } = page(t, html, 'https://catalog.example.org/');
     let now = 1_800_000_000_000;
-    const frames = [], requests = [], opened = [], menus = new Map();
+    const requests = [], menus = new Map();
     const storage = sharedStorage || new Map([
         ['imdbRsLoader.sharedCore.source.v2', core],
         ['imdbRsLoader.sharedCore.lastAttempt.v2', now]
@@ -30,9 +28,6 @@ function setup(t, types = ['movie', 'tv'], sharedStorage) {
         }
     }
     w.Date.now = () => now;
-    w.setTimeout = () => 0;
-    w.requestAnimationFrame = fn => { frames.push(fn); return frames.length; };
-    w.open = url => opened.push(url);
     w.GM_getValue = (key, fallback) => storage.has(key) ? storage.get(key) : fallback;
     w.GM_setValue = (key, value) => storage.set(key, value);
     w.GM_setValues = values => {
@@ -45,7 +40,7 @@ function setup(t, types = ['movie', 'tv'], sharedStorage) {
     w.GM_xmlhttpRequest = request => requests.push(request);
     w.eval(loader);
     return {
-        w, requests, storage, opened,
+        w, requests, storage, settle,
         button: type => w.document.querySelector(`#${type} button`),
         pending: type => requests.filter(request => request.url.endsWith(type === 'tv' ? '/series' : '/movie')),
         signal(type, hidden) {
@@ -60,14 +55,7 @@ function setup(t, types = ['movie', 'tv'], sharedStorage) {
         },
         refresh: () => menus.get('Refresh library status')(),
         focus: () => w.dispatchEvent(new w.Event('focus')),
-        advance: ms => { now += ms; },
-        async settle() {
-            for (let i = 0; i < 20; i++) {
-                await Promise.resolve();
-                frames.splice(0).forEach(fn => fn());
-            }
-            assert.equal(frames.length, 0, 'DOM work must settle');
-        }
+        advance: ms => { now += ms; }
     };
 }
 
@@ -92,8 +80,7 @@ for (const [type, service] of Object.entries(services)) {
         await page.settle();
         assert.match(page.button(type).title, /not configured/);
         assert.equal(page.pending(type).length, 1);
-        page.button(type).click();
-        assert.match(page.opened.at(-1), /\/add\/new\?/);
+        assert.match(destination(page.button(type)), /\/add\/new\?/);
     });
 
     test(`${service}: a restored tab discards its pending result and uses the other tab's refreshed cache`, async t => {
@@ -115,8 +102,7 @@ for (const [type, service] of Object.entries(services)) {
         await page.settle();
         assert.equal(page.pending(type).length, 1, 'the shared cache suffices');
         assert.equal(page.storage.get(cacheKey(type)).rows[0].id, 2);
-        page.button(type).click();
-        assert.ok(page.opened.at(-1).endsWith('/' + type + '-2'));
+        assert.ok(destination(page.button(type)).endsWith('/' + type + '-2'));
     });
 
     for (const oldFirst of [true, false]) {
@@ -146,8 +132,7 @@ for (const [type, service] of Object.entries(services)) {
             }
             assert.equal(h.storage.get(cacheKey(type)).rows[0].id, 2);
             assert.equal(h.button(type).textContent, `✓ In ${service}`);
-            h.button(type).click();
-            assert.equal(h.opened.at(-1), `https://${service.toLowerCase()}.example.com/${type === 'tv' ? 'series' : 'movie'}/${type}-2`);
+            assert.equal(destination(h.button(type)), `https://${service.toLowerCase()}.example.com/${type === 'tv' ? 'series' : 'movie'}/${type}-2`);
             h.advance(5 * 60_000 - 1);
             h.focus();
             await h.settle();
@@ -244,7 +229,7 @@ for (const [type, service] of Object.entries(services)) {
 test('one menu refresh updates both services and clears successful cached status', async t => {
     const h = setup(t);
     await h.settle();
-    for (const type of Object.keys(services)) respond(h.pending(type)[0], rows(type, 1));
+    for (const type of types) respond(h.pending(type)[0], rows(type, 1));
     await h.settle();
     h.refresh();
     for (const [type, service] of Object.entries(services)) {
@@ -253,12 +238,12 @@ test('one menu refresh updates both services and clears successful cached status
     }
     await h.settle();
     assert.equal(h.requests.length, 4, 'exactly one new request per displayed service');
-    for (const type of Object.keys(services)) respond(h.pending(type)[1], []);
+    for (const type of types) respond(h.pending(type)[1], []);
     await h.settle();
-    for (const type of Object.keys(services)) assert.match(h.button(type).title, /Not in library/);
+    for (const type of types) assert.match(h.button(type).title, /Not in library/);
 });
 
-for (const type of Object.keys(services)) {
+for (const type of types) {
     test(`${services[type]}: switching API servers with another tab in flight uses only the replacement credentials`, async t => {
         const page = setup(t);
         await page.settle();
@@ -269,7 +254,7 @@ for (const type of Object.keys(services)) {
         const editor = setup(t, [], page.storage);
         await editor.settle();
         const replacement = 'https://replacement.invalid/app';
-        const answers = Object.keys(services).flatMap(service => service === type
+        const answers = types.flatMap(service => service === type
             ? [replacement, 'replacement-key']
             : [page.storage.get(`imdbRs.library.${service}.url`), '']);
         editor.configure(...answers);
@@ -297,7 +282,6 @@ test('both services: changing keys, disabling and re-enabling refreshes checkmar
     const page = setup(t);
     const editor = setup(t, [], page.storage);
     await page.settle();
-    const types = Object.keys(services);
     const urls = types.map(type => page.storage.get(`imdbRs.library.${type}.url`));
     for (const type of types) respond(page.pending(type)[0], rows(type, 1));
     await page.settle();
