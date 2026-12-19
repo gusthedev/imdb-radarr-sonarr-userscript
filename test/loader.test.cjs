@@ -96,6 +96,10 @@ test('native updates retain the installed identity and point to the public loade
     assert.equal(fields.namespace, 'http://tampermonkey.net/');
     assert.equal(fields.updateURL, url);
     assert.equal(fields.downloadURL, url);
+    const published = fs.readFileSync(path.join(__dirname, '..', 'loader-version.txt'), 'utf8');
+    assert.match(published, /^(?:0|[1-9]\d{0,14})(?:\.(?:0|[1-9]\d{0,14})){2}\r?\n?$/);
+    assert.deepEqual([...loaderSource.matchAll(/^\/\/ @version +(.+)$/gm)].map(m => m[1]), [published.trim()]);
+    assert.equal(loaderSource.match(/const LOADER_VERSION = '([^']+)'/)[1], fields.version);
     assert.deepEqual([...loaderSource.matchAll(/^\/\/ @connect +(.+)$/gm)].map(m => m[1]), ['api.github.com']);
 });
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Shared Core)
 // @namespace    shared.imdb.radarr.sonarr
-// @version      5.8.8
+// @version      5.8.9
 // @description  Adds Radarr and Sonarr controls for canonical IMDb, TMDB, and TVDB titles using loader-provided endpoints.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -18,7 +18,7 @@
 (function () {
     'use strict';
 
-    const CORE_VERSION = '5.8.8';
+    const CORE_VERSION = '5.8.9';
     const INSTANCE_KEY = Symbol.for('shared.imdb.radarr.sonarr.instance');
     if (globalThis[INSTANCE_KEY]) return;
 
@@ -65,7 +65,9 @@
     const ambiguousTypes = loaderConfig.ambiguousImdbBehavior === 'sonarr' ? ['tv']
         : loaderConfig.ambiguousImdbBehavior === 'radarr' ? ['movie'] : services;
     const providerPage = ['imdb.com', 'themoviedb.org', 'thetvdb.com'].some(matchesDomain);
-    const PEERS = 'a[href*="themoviedb.org/"], a[href*="thetvdb.com/"]';
+    const TVDB_LINK = 'a[href*="thetvdb.com/"]';
+    const TVDB_IDS = ['data-tvdb-id', 'data-series-id'];
+    const PEERS = 'a[href*="themoviedb.org/"], ' + TVDB_LINK;
     const LINK_SELECTOR = 'a[href*="imdb.com/title/"], ' + PEERS;
     const TITLE_HINTS = 'a[href*="wikipedia.org/wiki/"], a[href*="tv.apple.com/"]';
     const CONTROL_SELECTOR = '.mdblist-link-wrap[data-imdb-rs-control="true"]';
@@ -732,6 +734,7 @@
         }
         if (reference.libraryKey) option('Refresh status', loaderConfig.refreshLibrary);
         option('Check for updates', loaderConfig.checkForUpdate);
+        option('Settings', loaderConfig.openSettings);
         shadow.append(style, dialog);
         document.documentElement.appendChild(host);
         details = { group, dialog, rows, reason };
@@ -1075,6 +1078,15 @@
         const choices = new Map([...releases.values()].map(c => [referenceKey(c.group.reference), c]));
         shortcut ??= createShortcut(intent.query);
         const { picker, title, root } = shortcut;
+        // Keep an explicit choice when the same TVDB link gains or changes its ID.
+        const previous = shortcut.selected && controls.get(shortcut.owner);
+        if (previous?.reference.source === 'tvdb' && previous.reference.type === 'tv'
+            && shortcut.selected === referenceKey(previous.reference)) {
+            for (const [key, choice] of choices) {
+                if (choice.group.owner === previous.owner && choice.group.reference.source === 'tvdb'
+                    && choice.group.reference.type === 'tv') shortcut.selected = key;
+            }
+        }
         const current = choices.get(shortcut.selected) || choices.values().next().value;
         const { group } = current;
         const options = [...choices].map(([key, c]) => [key, c.title]);
@@ -1145,7 +1157,11 @@
             if (!wrapper && other?.isConnected && controls.get(other)?.container !== container) {
                 // Prefer title results over AI citations, preserving equal-ranked owners on hover.
                 const owner = controls.get(other)?.owner;
-                if (owner?.isConnected && (score ?? linkPlacementScore(link)) <= linkPlacementScore(owner)) continue;
+                // A reused owner later in the document may already point to a different ID.
+                if (owner?.isConnected && (score ?? linkPlacementScore(link)) <= linkPlacementScore(owner)) {
+                    const current = peerRefs?.has(owner) ? peerRefs.get(owner) : extractMediaReference(owner);
+                    if (current && referenceKey(current) === key) continue;
+                }
                 other.remove();
             }
             const routing = resolveTypes(reference, link, links.length === 1 ? container : null);
@@ -1255,7 +1271,7 @@
         }
     }
 
-    const OWNED = `${CONTROL_SELECTOR}, #${PAGE_CONTROL_ID}, #mdblist-userscript-styles, #imdb-rs-details`;
+    const OWNED = `${CONTROL_SELECTOR}, #${PAGE_CONTROL_ID}, #mdblist-userscript-styles, #imdb-rs-details, #imdb-rs-settings`;
     function isOwnedNode(node) {
         const element = isElementNode(node) ? node : node?.parentElement;
         return Boolean(element?.closest(OWNED));
@@ -1291,6 +1307,13 @@
                     continue;
                 }
                 if (!isAnchorNode(target)) continue;
+                if (TVDB_IDS.includes(mutation.attributeName)) {
+                    if (!target.matches(TVDB_LINK) || mutation.oldValue === target.getAttribute(mutation.attributeName)) continue;
+                    // A late ID can activate a legacy series link or split duplicate Google results.
+                    peerIndexDirty = true;
+                    queueRoot(target);
+                    continue;
+                }
                 if (googleHints && ((mutation.attributeName === 'href' && (target.matches(RESULT_LABELS)
                     || /wikipedia\.org\/wiki\/|tv\.apple\.com\//.test(mutation.oldValue || '')
                     || target.querySelector('h3, [role="heading"]')))
@@ -1377,7 +1400,7 @@
 
     new MutationObserver(handleMutations).observe(document.documentElement, {
         attributes: true,
-        attributeFilter: providerPage ? ['type'] : ['href', 'aria-label', 'title', 'itemtype'],
+        attributeFilter: providerPage ? ['type'] : ['href', 'aria-label', 'title', 'itemtype', ...TVDB_IDS],
         attributeOldValue: !providerPage,
         characterData: true,
         childList: true,

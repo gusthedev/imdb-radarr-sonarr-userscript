@@ -563,6 +563,115 @@ test('year and full provider suffix distinguish same-name movies and shows', asy
 });
 
 const shortcut = d => d.getElementById('imdb-rs-page-control')?.shadowRoot;
+
+test('late TVDB IDs update both Google controls and clear stale Sonarr matches', async t => {
+    const h = setup(t, '<article><a href="https://thetvdb.com/series/meridian"><h3>Meridian</h3></a></article>',
+        'https://www.google.com/search?q=meridian', {
+            readLibrary: async () => ({ state: 'ready', rows: [{ tvdbId: 42, titleSlug: 'my-meridian' }] })
+        });
+    const d = h.w.document;
+    const link = d.querySelector('article a');
+    async function check(inlineLabel, shortcutLabel, path) {
+        await h.settle();
+        for (const [root, label] of [[d.querySelector('article'), inlineLabel], [shortcut(d), shortcutLabel]]) {
+            assert.deepEqual(actions(root), [label]);
+            assert.equal(destination(root.querySelector('.mdblist-btn')), 'https://sonarr.example.com' + path);
+        }
+    }
+    await check('Sonarr', 'Search Sonarr', '/add/new?term=Meridian');
+    link.dataset.seriesId = '42';
+    await check('✓ In Sonarr', '✓ In Sonarr', '/series/my-meridian');
+    link.dataset.tvdbId = '43';
+    await check('Sonarr', 'Add to Sonarr', '/add/new?term=tvdb%3A43');
+    link.dataset.tvdbId = 'invalid';
+    await check('✓ In Sonarr', '✓ In Sonarr', '/series/my-meridian');
+    delete link.dataset.seriesId;
+    await check('Sonarr', 'Search Sonarr', '/add/new?term=Meridian');
+});
+
+test('late TVDB IDs respect URL precedence on a generic page and ignore unrelated links', async t => {
+    const h = setup(t, '<article><a href="https://thetvdb.com/series/meridian?id=12">Meridian</a></article>'
+        + '<aside><a href="/about">About</a></aside>', 'https://catalog.example.org/');
+    await h.settle();
+    const d = h.w.document;
+    const link = d.querySelector('article a');
+    const target = () => destination(d.querySelector('article .mdblist-btn'));
+    const before = h.scans();
+    d.querySelector('aside a').dataset.tvdbId = '99';
+    await h.settle();
+    assert.equal(h.scans(), before);
+    assert.deepEqual(actions(d.querySelector('aside')), []);
+    link.dataset.tvdbId = '21';
+    await h.settle();
+    assert.match(target(), /term=tvdb%3A12$/);
+    link.search = '';
+    await h.settle();
+    assert.match(target(), /term=tvdb%3A21$/);
+    link.dataset.tvdbId = '22';
+    await h.settle();
+    assert.match(target(), /term=tvdb%3A22$/);
+    delete link.dataset.tvdbId;
+    await h.settle();
+    assert.match(target(), /term=Meridian$/);
+});
+
+test('late TVDB IDs restore an earlier Google duplicate when the winning link changes ID', async t => {
+    const h = setup(t, '<article id="first"><a href="https://thetvdb.com/series/12">Meridian</a></article>'
+        + '<article id="winner"><a href="https://thetvdb.com/series/meridian" data-tvdb-id="12"><h3>Meridian</h3></a></article>',
+        'https://www.google.com/search?q=meridian');
+    await h.settle();
+    const d = h.w.document;
+    const first = d.getElementById('first'), winner = d.getElementById('winner');
+    assert.deepEqual(actions(first), []);
+    assert.deepEqual(actions(winner), ['Sonarr']);
+    winner.querySelector('a').dataset.tvdbId = '34';
+    await h.settle();
+    assert.deepEqual(actions(first), ['Sonarr']);
+    assert.match(destination(first.querySelector('.mdblist-btn')), /term=tvdb%3A12$/);
+    assert.match(destination(winner.querySelector('.mdblist-btn')), /term=tvdb%3A34$/);
+    assert.equal(shortcut(d).querySelector('select').options.length, 2);
+});
+
+test('late TVDB IDs on a legacy series link supply and withdraw the IMDb peer hint', async t => {
+    const h = setup(t, result('Meridian') + '<article><a href="https://thetvdb.com/index.php?tab=series"><h3>Meridian</h3></a></article>',
+        'https://duckduckgo.com/?q=meridian');
+    await h.settle();
+    const [imdb, tvdb] = h.w.document.querySelectorAll('article');
+    const link = tvdb.querySelector('a');
+    assert.deepEqual(actions(imdb), ['Radarr', 'Sonarr']);
+    assert.deepEqual(actions(tvdb), []);
+    link.dataset.seriesId = '42';
+    await h.settle();
+    assert.deepEqual(actions(imdb), ['Sonarr']);
+    assert.match(destination(tvdb.querySelector('.mdblist-btn')), /term=tvdb%3A42$/);
+    delete link.dataset.seriesId;
+    await h.settle();
+    assert.deepEqual(actions(imdb), ['Radarr', 'Sonarr']);
+    assert.deepEqual(actions(tvdb), []);
+});
+
+test('late TVDB IDs keep the selected Google series through a pending library response', async t => {
+    let complete;
+    const h = setup(t, '<article><a href="https://thetvdb.com/series/first"><h3>First</h3></a></article>'
+        + '<article><a href="https://thetvdb.com/series/second"><h3>Second</h3></a></article>', google,
+        { readLibrary: () => new Promise(resolve => { complete = resolve; }) });
+    await h.settle();
+    const d = h.w.document, root = shortcut(d), picker = root.querySelector('select');
+    picker.selectedIndex = 1;
+    picker.dispatchEvent(new h.w.Event('change'));
+    const link = d.querySelector('article:last-of-type a');
+    link.dataset.tvdbId = '42';
+    await h.settle();
+    assert.match(destination(root.querySelector('.mdblist-btn')), /term=tvdb%3A42$/);
+    link.dataset.tvdbId = '43';
+    await h.settle();
+    complete({ state: 'ready', rows: [{ tvdbId: 42, titleSlug: 'old' }] });
+    await h.settle();
+    assert.equal(picker.selectedOptions[0].textContent, 'Second');
+    assert.deepEqual(actions(root), ['Add to Sonarr']);
+    assert.match(destination(root.querySelector('.mdblist-btn')), /term=tvdb%3A43$/);
+});
+
 test('a Google series shortcut shares the lookup, shows the exact hit and restores inline controls when dismissed', async t => {
     let complete, requests = 0;
     const h = setup(t, result('Nocturne (TV Series 2026', 'tt26598805'),

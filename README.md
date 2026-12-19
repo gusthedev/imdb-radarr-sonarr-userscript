@@ -16,13 +16,21 @@ The loader and shared core are public. Each browser keeps its service addresses,
 
 For a local copy that uses the same name and namespace, confirm that Tampermonkey offers an update. Existing library URLs are used once as defaults if both are present. If your add-screen URLs differ, set them in **Configure Radarr and Sonarr**. Move custom metadata exclusions into **User excludes** and API permissions into **User domain whitelist** before switching. Older example copies with a different identity have separate storage.
 
-Loader 5.8.6 normally stores one shared core and starts it immediately. When an update is pending, the loader temporarily keeps the last working version, even if several downloads arrive before reload. The next page load tries the update and removes the spare on successful startup. If startup fails, the previous core can still start offline. After that first successful start, a later failure requires a fresh download.
+Loader 5.8.7 normally stores one shared core and starts it immediately. When an update is pending, the loader temporarily keeps the last working version, even if several downloads arrive before reload. The next page load tries the update and removes the spare on successful startup. If startup fails, the previous core can still start offline. After that first successful start, a later failure requires a fresh download.
 
-Background checks use conditional requests at most once an hour while the core is running. Tampermonkey menu commands can bypass caches for an update check, show the active, cached and temporary rollback versions, and choose how ambiguous IMDb links behave. This makes the GitHub repository a trusted code source, so review repository changes and protect the GitHub account with strong authentication.
+Background core checks use conditional requests at most once an hour while the core is running. Tampermonkey menu commands can bypass caches for an update check, show the active, cached and temporary rollback versions, and choose how ambiguous IMDb links behave. This makes the GitHub repository a trusted code source, so review repository changes and protect the GitHub account with strong authentication.
+
+### Checking the loader
+
+Open **IMDb settings** in Tampermonkey or **… → Settings** on a title. The dialog shows the loader running in this tab and its active core. Opening Settings checks the public `loader-version.txt` at most once an hour per installation, shared across tabs. **Check loader now** bypasses the interval. **Check core now** uses the separate shared-core updater.
+
+- **Available** means GitHub has a newer loader. Use Tampermonkey’s native update command to install it.
+- **Installed** means Tampermonkey reported a newer local version in this profile. Reload the old tab to use it.
+- If a check fails, Settings keeps the last known release. The loader check sends an anonymous request for the version only. It sends no page or library data and never runs the response, installs a script, reloads a tab or polls in the background.
 
 ## Using the controls
 
-Core 5.8.8 works with existing loaders. Select **Check for shared-core updates now** and reload a result or title page. The script opens a search or an existing title in your app. You still confirm any addition there.
+Core 5.8.9 works with existing loaders. Select **Check for shared-core updates now** and reload a result or title page. The script opens a search or an existing title in your app. You still confirm any addition there.
 
 - A film icon opens Radarr and a TV icon opens Sonarr. A green check means the exact ID matched your library. The options button **…** shows the title, provider ID, reason for the choice, library status and current core version. On an IMDb result you can choose the other service there.
 - On IMDb, TMDB and TVDB, one control appears near the top of the title page. On Google, any inline title button triggers a shortcut in the upper right. Search terms rank the choices, so adding an actor’s name still works. Use the dropdown to switch titles or **×** to restore all inline buttons for this search. Only the selected button moves to the top.
@@ -58,7 +66,7 @@ Library IDs are indexed once per response. The script skips status requests for 
 - Canonical IMDb `/title/<id>` links use `imdb:<id>`. Movies open Radarr and series open Sonarr. Uncertain results follow the configured preference.
 - Canonical TMDB `/movie/<id>-<optional-slug>` links open Radarr using `tmdb:<id>`.
 - Canonical TMDB `/tv/<id>-<optional-slug>` links open Sonarr using `tmdb:<id>`. An optional locale prefix such as `/pt-BR/` is supported.
-- Canonical TVDB `/series/<id-or-slug>` links open Sonarr. Numeric IDs use `tvdb:<id>`; slug-only links fall back to a normal title search.
+- Canonical TVDB `/series/<id-or-slug>` links open Sonarr. Numeric IDs use `tvdb:<id>`. Slug-only links fall back to a title search. When a site adds, changes or removes `data-tvdb-id` or `data-series-id` on a link, the shortcut, inline buttons and Sonarr status follow the current ID. Valid query IDs take priority.
 - Canonical TVDB `/movies/<id-or-slug>` links open Radarr with a title search, since Radarr does not look up TVDB movie IDs. The visible title is preferred, with a readable slug as fallback; numeric URLs need a visible title.
 - Legacy TVDB series URLs such as `/?tab=series&id=<id>` and `/?tab=series&seriesid=<id>` use the exact numeric TVDB ID.
 
@@ -67,6 +75,8 @@ Links to cast, people, episode lists and other subpages are ignored. The IMDb pa
 ## Development checks
 
 Development requires Node.js `>=26.13.1`. Use the version pinned in `.node-version` to match CI.
+
+Keep `loader-version.txt` in sync with the loader’s `@version` and `LOADER_VERSION`. Tests verify the three values, the fixed metadata request, throttling across tabs, offline behavior and the distinction between published and installed releases.
 
 Run `npm ci` followed by `npm test` to exercise canonical URL parsing, legacy TVDB IDs, isolated provider controls and navigation, delayed search-result hydration, page/tab restoration, ambiguous IMDb preferences, safe Google placement, cross-browser DOM wrappers, cold and warm cache behavior, rollback recovery, offline fallback, status reporting, and manual cache bypass. The single CI workflow and weekly dependency updates remain active; there are no separate legacy publishing workflows.
 
