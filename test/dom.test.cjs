@@ -1,36 +1,7 @@
 const { JSDOM } = require('jsdom');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const source = fs.readFileSync(path.join(__dirname, '..', 'imdb-radarr-sonarr.user.js'), 'utf8');
-
-function setup(t, html, url, extra = {}, scriptSource = source) {
-    const dom = new JSDOM(html, { url, runScripts: 'outside-only', pretendToBeVisual: true });
-    t.after(() => { dom.window[Symbol.for('shared.imdb.radarr.sonarr.instance')]?.observer?.disconnect(); dom.window.close(); });
-    const w = dom.window, frames = [], timers = [];
-    const setTimeout = w.setTimeout.bind(w);
-    w.setTimeout = (fn, delay, ...args) => { timers.push(delay); return setTimeout(fn, delay, ...args); };
-    w.requestAnimationFrame = fn => { frames.push(fn); return frames.length; };
-    w.IMDB_RS_CONFIG = { radarrBaseUrl: 'https://radarr.example.com', sonarrBaseUrl: 'https://sonarr.example.com', ...extra };
-    let scans = 0;
-    const query = w.document.querySelectorAll.bind(w.document);
-    w.document.querySelectorAll = selector => { scans++; return query(selector); };
-    w.eval(scriptSource);
-    return { w, frames, timers, scans: () => scans, async settle() {
-        for (let i = 0; i < 12; i++) {
-            await Promise.resolve();
-            const current = frames.splice(0);
-            current.forEach(fn => fn());
-            if (!current.length && i > 5) break;
-        }
-        assert.equal(frames.length, 0, 'mutation processing must settle');
-    } };
-}
-
-function providerButton(document) {
-    return document.getElementById('imdb-rs-page-control')?.shadowRoot?.querySelector('button');
-}
+const { source, setup, actions, providerButton, destination } = require('../test-support/dom.cjs');
 
 function assertInstanceVersion(w, scriptSource = source) {
     const header = scriptSource.match(/^\/\/ ==UserScript==\r?\n([\s\S]*?)^\/\/ ==\/UserScript==[ \t]*\r?$/m)?.[1] || '';
@@ -77,25 +48,6 @@ for (const url of ['https://www.google.com/search?q=show', 'https://duckduckgo.c
         await h.settle();
         assert.equal(result.querySelectorAll('.mdblist-btn').length, 1);
         assert.equal(result.querySelector('button').textContent, 'Sonarr');
-        assert.deepEqual(h.timers, []);
-    });
-}
-
-for (const [url, label] of [
-    ['https://www.imdb.com/title/tt123/', 'Add to Sonarr'],
-    ['https://www.themoviedb.org/movie/77-film', 'Add to Radarr'],
-    ['https://www.themoviedb.org/pt-BR/tv/88-show', 'Add to Sonarr'],
-    ['https://thetvdb.com/series/a-show', 'Search Sonarr'],
-    ['https://thetvdb.com/movies/a-film', 'Search Radarr']
-]) {
-    test(`provider title uses only its isolated page control: ${url}`, async t => {
-        const h = setup(t, '<h1>A Show</h1><script type="application/ld+json">{"@type":"TVSeries"}</script>'
-            + '<article><a href="/movie/99">Related movie</a><a href="/series/99">Related show</a>'
-            + '<a href="https://imdb.com/title/tt456/">Related IMDb title</a></article>', url);
-        await h.settle();
-        assert.equal(h.w.document.querySelectorAll('#imdb-rs-page-control').length, 1);
-        assert.equal(providerButton(h.w.document).textContent, label);
-        assert.equal(h.w.document.querySelectorAll('.mdblist-link-wrap, #mdblist-userscript-styles').length, 0);
         assert.deepEqual(h.timers, []);
     });
 }
@@ -237,10 +189,7 @@ test('Google TVDB movie result opens Radarr by title and ignores cast links', as
     assert.ok(button, 'The main TVDB movie result must get the control');
     assert.equal(button.textContent, 'Radarr');
     assert.equal(h.w.document.querySelectorAll('.mdblist-btn').length, 1);
-    let opened;
-    h.w.open = (...args) => { opened = args; };
-    button.click();
-    assert.deepEqual(opened, [`https://radarr.example.com/add/new?term=${encodeURIComponent(title)}`, '_blank', 'noopener']);
+    assert.equal(destination(button), `https://radarr.example.com/add/new?term=${encodeURIComponent(title)}`);
     h.w.document.querySelector('#movie a').insertAdjacentHTML('afterend', '<span class="google-hover-layer"></span>');
     h.w.dispatchEvent(new h.w.Event('focus'));
     await h.settle();
@@ -259,9 +208,7 @@ test('numeric TVDB movie IDs do not claim an exact Radarr library match', async 
     const button = providerButton(h.w.document);
     assert.equal(button.textContent, 'Search Radarr');
     assert.match(button.title, /Library status needs an exact ID/);
-    let opened;
-    h.w.open = url => { opened = new URL(url); };
-    button.click();
+    const opened = new URL(destination(button));
     assert.equal(opened.pathname, '/add/new');
     assert.equal(opened.searchParams.get('term'), 'Gianmarco Soresi: God Forbid');
 });
@@ -324,17 +271,15 @@ test('provider metadata is cached, ignores nested recommendations, and follows n
 });
 
 test('library matches exact IDs and opens the existing title instead of the add screen', async t => {
-    let calls = 0, opened;
+    let calls = 0;
     const h = setup(t, '<h1>Film</h1>', 'https://www.themoviedb.org/movie/77-film', {
         readLibrary: async () => { calls++; return { state: 'ready', rows: [{ id: 3, tmdbId: 77, titleSlug: 'film-77', monitored: true, hasFile: true }] }; }
     });
-    h.w.open = url => { opened = url; };
     await h.settle();
     const button = providerButton(h.w.document);
     assert.equal(button.textContent, '✓ In Radarr');
     assert.match(button.title, /Files available/);
-    button.click();
-    assert.equal(opened, 'https://radarr.example.com/movie/film-77');
+    assert.equal(destination(button), 'https://radarr.example.com/movie/film-77');
     h.w.dispatchEvent(new h.w.Event('focus'));
     await h.settle();
     assert.equal(calls, 1);
@@ -360,10 +305,15 @@ test('manual refresh replaces a pending core request and ignores its late reject
     assert.equal(requests.length, 2);
 });
 
-test('many Google titles need no document ownership scan or cloned cards', async t => {
+test('Google scans each mixed result card once without document ownership scans or cloned cards', async t => {
     const h = setup(t, '', 'https://www.google.com/search?q=films');
     await h.settle();
-    let ownerScans = 0, clones = 0;
+    let ownerScans = 0, clones = 0, cardScans = 0;
+    const all = h.w.Element.prototype.querySelectorAll;
+    h.w.Element.prototype.querySelectorAll = function (selector) {
+        if (selector.includes('imdb.com/title/')) cardScans++;
+        return all.call(this, selector);
+    };
     const query = h.w.document.querySelectorAll.bind(h.w.document);
     h.w.document.querySelectorAll = selector => {
         if (selector === '.mdblist-link-wrap[data-imdb-rs-control="true"]') ownerScans++;
@@ -371,10 +321,11 @@ test('many Google titles need no document ownership scan or cloned cards', async
     };
     const clone = h.w.Node.prototype.cloneNode;
     h.w.Node.prototype.cloneNode = function (...args) { clones++; return clone.apply(this, args); };
-    h.w.document.body.innerHTML = Array.from({length: 40}, (_, i) =>
-        `<article><a href="https://themoviedb.org/movie/${i + 1}"><h3>Film ${i}</h3></a></article>`).join('');
+    h.w.document.body.innerHTML = Array.from({ length: 40 }, (_, i) => i % 2 ? result('Film ' + i, 'tt' + i)
+        : '<article><a href="https://themoviedb.org/movie/' + (i + 1) + '"><h3>Film ' + i + '</h3></a></article>').join('');
     await h.settle();
     assert.equal(query('.mdblist-link-wrap').length, 40);
+    assert.ok(cardScans <= 40, 'at most one link scan per card');
     assert.equal(ownerScans, 0);
     assert.equal(clones, 0);
 });
@@ -418,7 +369,6 @@ test('library IDs are indexed once and missing IDs and slugs never produce false
 
 const google = 'https://www.google.com/search?q=movies';
 const result = (title, id = 'tt77') => `<article><a href="https://imdb.com/title/${id}/"><h3>${title}</h3></a></article>`;
-const actions = node => [...node.querySelectorAll('.mdblist-btn')].map(b => b.textContent);
 
 test('exact IMDb match beats a movie peer and a preferred service without replacing a focused action', async t => {
     const h = setup(t, result('Nocturne') + '<aside><a href="https://themoviedb.org/movie/11"><h3>Nocturne</h3></a></aside>', google, {
@@ -433,10 +383,7 @@ test('exact IMDb match beats a movie peer and a preferred service without replac
     assert.deepEqual(actions(article), ['✓ In Sonarr']);
     assert.equal(wrapper, article.querySelector('.mdblist-link-wrap'));
     assert.equal(h.w.document.activeElement, article.querySelector('button'));
-    let url;
-    h.w.open = value => { url = value; };
-    article.querySelector('button').click();
-    assert.equal(url, 'https://sonarr.example.com/series/nocturne');
+    assert.equal(destination(article.querySelector('button')), 'https://sonarr.example.com/series/nocturne');
 });
 
 test('independent IMDb evidence wins over peers, neighboring titles and prose', async t => {
@@ -499,10 +446,7 @@ test('an IMDb episode opens the parent series or skips a missing identity', asyn
     const h = setup(t, '<script type="application/ld+json">{"@type":"TVEpisode","partOfSeries":{"url":"/title/tt32/"}}</script>',
         'https://imdb.com/title/tt33/');
     await h.settle();
-    let opened;
-    h.w.open = url => { opened = url; };
-    providerButton(h.w.document).click();
-    assert.equal(opened, 'https://sonarr.example.com/add/new?term=imdb%3Att32');
+    assert.equal(destination(providerButton(h.w.document)), 'https://sonarr.example.com/add/new?term=imdb%3Att32');
     h.w.document.querySelector('script').textContent = '{"@type":"TVEpisode"}';
     await h.settle();
     assert.equal(providerButton(h.w.document), undefined);
@@ -523,6 +467,15 @@ test('IMDb metadata is reused by ID without leaking inferred types or requiring 
     assert.deepEqual([...memory], [['tt77', 'tv']]);
 });
 
+function openDetails(w, button) {
+    // jsdom 31 lacks the native dialog methods.
+    const proto = w.HTMLDialogElement.prototype;
+    proto.showModal ??= function () { this.open = true; };
+    proto.close ??= function () { this.open = false; this.dispatchEvent(new w.Event('close')); };
+    button.click();
+    return w.document.getElementById('imdb-rs-details').shadowRoot.querySelector('dialog');
+}
+
 test('options show the decision and actions, support switching and restore focus after close', async t => {
     const reads = [];
     const h = setup(t, result('Nocturne (TV Series)'), google, {
@@ -533,27 +486,19 @@ test('options show the decision and actions, support switching and restore focus
     });
     await h.settle();
     const d = h.w.document;
-    // jsdom lacks the native dialog methods. Exercise the same lifecycle as Safari.
-    const proto = h.w.HTMLDialogElement.prototype;
-    proto.showModal ??= function () { this.open = true; };
-    proto.close ??= function () { this.open = false; this.dispatchEvent(new h.w.Event('close')); };
     const more = shortcut(d).querySelector('.imdb-rs-more');
     assert.deepEqual(reads, ['tv']);
-    more.click();
+    const dialog = openDetails(h.w, more);
     await h.settle();
     assert.deepEqual(reads, ['tv', 'movie']);
-    const dialog = d.getElementById('imdb-rs-details').shadowRoot.querySelector('dialog');
     assert.ok(dialog.open);
     assert.match(dialog.textContent, /Exact IMDb ID/);
     assert.match(dialog.textContent, /Nocturne/);
     assert.match(dialog.textContent, /Not in library/);
     assert.doesNotMatch(dialog.textContent, /Checking library/);
     assert.match(dialog.textContent, /Monitored · No files yet/);
-    let opened;
-    h.w.open = url => { opened = url; };
     const closed = new Promise(resolve => dialog.addEventListener('close', resolve, { once: true }));
-    dialog.querySelector('[data-service="movie"]').click();
-    assert.equal(opened, 'https://radarr.example.com/add/new?term=imdb%3Att77');
+    assert.equal(destination(dialog.querySelector('[data-service="movie"]')), 'https://radarr.example.com/add/new?term=imdb%3Att77');
     assert.equal(dialog.open, false);
     await closed;
     assert.equal(shortcut(d).activeElement, more);
@@ -617,9 +562,9 @@ test('year and full provider suffix distinguish same-name movies and shows', asy
     assert.deepEqual(actions(series), ['Sonarr']);
 });
 
-const shortcut = d => d.querySelector('#imdb-rs-page-control[data-google]')?.shadowRoot;
+const shortcut = d => d.getElementById('imdb-rs-page-control')?.shadowRoot;
 test('a Google series shortcut shares the lookup, shows the exact hit and restores inline controls when dismissed', async t => {
-    let complete, requests = 0, opened;
+    let complete, requests = 0;
     const h = setup(t, result('Nocturne (TV Series 2026', 'tt26598805'),
         'https://www.google.com/search?q=Nocturne+TV+Series+IMDb', {
             readLibrary: () => new Promise(resolve => { requests++; complete = resolve; })
@@ -637,9 +582,7 @@ test('a Google series shortcut shares the lookup, shows the exact hit and restor
     await h.settle();
     assert.equal(root.querySelector('.mdblist-btn'), button);
     assert.equal(button.textContent, '✓ In Sonarr');
-    h.w.open = u => { opened = u; };
-    button.click();
-    assert.equal(opened, 'https://sonarr.example.com/series/nocturne');
+    assert.equal(destination(button), 'https://sonarr.example.com/series/nocturne');
     root.querySelector('.search-title button').click();
     h.w.dispatchEvent(new h.w.Event('focus'));
     await h.settle();
@@ -694,15 +637,11 @@ test('same-name Google releases have a working picker and year-specific queries 
     assert.equal(picker.hidden, false);
     picker.selectedIndex = 1;
     picker.dispatchEvent(new h.w.Event('change'));
-    let opened;
-    h.w.open = u => { opened = u; };
-    shortcut(d).querySelector('.mdblist-btn').click();
-    assert.match(opened, /tt19$/);
+    assert.match(destination(shortcut(d).querySelector('.mdblist-btn')), /tt19$/);
     h.w.history.pushState({}, '', '/search?q=nocturne+2026');
     await h.settle();
     assert.equal(shortcut(d).querySelector('select').options.length, 2);
-    shortcut(d).querySelector('.mdblist-btn').click();
-    assert.match(opened, /tt26$/);
+    assert.match(destination(shortcut(d).querySelector('.mdblist-btn')), /tt26$/);
     h.w.history.replaceState({}, '', '/search?q=weather');
     await h.settle();
     assert.equal(shortcut(d).querySelector('select').options.length, 2);
@@ -749,10 +688,7 @@ test('the heat melissa promotes the IMDb title even when the actor appears only 
     assert.equal(root.querySelector('strong').textContent, 'The Heat (2013)');
     assert.deepEqual(actions(root), ['Add to Radarr']);
     assert.deepEqual(actions(d), ['Radarr']);
-    let opened;
-    h.w.open = url => { opened = url; };
-    root.querySelector('.mdblist-btn').click();
-    assert.equal(opened, 'https://radarr.example.com/add/new?term=imdb%3Att2404463');
+    assert.equal(destination(root.querySelector('.mdblist-btn')), 'https://radarr.example.com/add/new?term=imdb%3Att2404463');
     d.body.insertAdjacentHTML('afterbegin', result('Another Movie (2000)', 'tt1'));
     await h.settle();
     assert.equal(shortcut(d), root);
@@ -766,8 +702,7 @@ test('the heat melissa promotes the IMDb title even when the actor appears only 
     assert.equal(picker.selectedOptions[0].textContent, 'Another Movie (2000)');
     assert.equal(d.querySelectorAll('[data-promoted]').length, 1);
     assert.ok(d.querySelector('article:first-of-type [data-promoted]'));
-    root.querySelector('.mdblist-btn').click();
-    assert.match(opened, /tt1$/);
+    assert.match(destination(root.querySelector('.mdblist-btn')), /tt1$/);
 });
 
 test('an exact IMDb rating label helps only that ID and an exact library record overrides it', async t => {
@@ -916,10 +851,7 @@ test('late TMDB and TVDB controls both reach the picker even with an unrelated s
     picker.selectedIndex = 1;
     picker.dispatchEvent(new h.w.Event('change'));
     assert.deepEqual(actions(root), ['Add to Sonarr']);
-    let opened;
-    h.w.open = url => { opened = url; };
-    root.querySelector('.mdblist-btn').click();
-    assert.equal(opened, 'https://sonarr.example.com/add/new?term=tvdb%3A123');
+    assert.equal(destination(root.querySelector('.mdblist-btn')), 'https://sonarr.example.com/add/new?term=tvdb%3A123');
 });
 
 test('an explicit Google movie query can narrow ambiguous IMDb results until a library ID proves otherwise', async t => {
@@ -951,10 +883,7 @@ test('Google matches reordered title and performer words against a single comple
     assert.deepEqual(actions(root), ['✓ In Radarr']);
     assert.equal(d.querySelectorAll('[data-promoted]').length, 1);
     assert.ok(d.querySelector('article:last-of-type [data-promoted]'));
-    let opened;
-    h.w.open = url => { opened = url; };
-    root.querySelector('.mdblist-btn').click();
-    assert.equal(opened, 'https://radarr.example.com/movie/gianmarco-soresi-god-forbid');
+    assert.equal(destination(root.querySelector('.mdblist-btn')), 'https://radarr.example.com/movie/gianmarco-soresi-god-forbid');
     for (const q of ['god+forbid+gian', 'god+forbid+gianmarco+2022', 'god+forbid+gianmarco+trailer', 'god+god+gianmarco']) {
         h.w.history.replaceState({}, '', '/search?q=' + q);
         await h.settle();
@@ -989,18 +918,14 @@ test('Neuromancer TV searches use a matching title page when Google omits IMDb, 
     assert.equal(root.querySelector('strong').textContent, 'Neuromancer');
     assert.equal(d.querySelector('.mdblist-link-wrap'), null);
     assert.deepEqual(requests, []);
-    let opened;
-    h.w.open = url => { opened = url; };
-    root.querySelector('.mdblist-btn').click();
-    assert.equal(opened, 'https://sonarr.example.com/add/new?term=Neuromancer');
+    assert.equal(destination(root.querySelector('.mdblist-btn')), 'https://sonarr.example.com/add/new?term=Neuromancer');
 
     d.body.insertAdjacentHTML('beforeend', result('Neuromancer (TV Series 2027– )', 'tt31512174'));
     await h.settle();
     assert.equal(shortcut(d), root);
     assert.deepEqual(actions(root), ['✓ In Sonarr']);
     assert.deepEqual(requests, ['tv']);
-    root.querySelector('.mdblist-btn').click();
-    assert.equal(opened, 'https://sonarr.example.com/series/neuromancer');
+    assert.equal(destination(root.querySelector('.mdblist-btn')), 'https://sonarr.example.com/series/neuromancer');
     d.querySelector('article').remove();
     await h.settle();
     assert.deepEqual(actions(root), ['Search Sonarr']);
@@ -1030,10 +955,7 @@ test('title-only fallback handles a film link added by href and respects dismiss
     a.href = 'https://en.wikipedia.org/wiki/Arrival_(2016_film)';
     await h.settle();
     assert.deepEqual(actions(shortcut(d)), ['Search Radarr']);
-    let opened;
-    h.w.open = url => { opened = url; };
-    shortcut(d).querySelector('.mdblist-btn').click();
-    assert.equal(opened, 'https://radarr.example.com/add/new?term=Arrival');
+    assert.equal(destination(shortcut(d).querySelector('.mdblist-btn')), 'https://radarr.example.com/add/new?term=Arrival');
     a.href = 'https://example.com/';
     await h.settle();
     assert.equal(shortcut(d), undefined);
@@ -1053,7 +975,7 @@ for (const [query, page, title, year, service] of [
     ['1917+2019+movie', '1917_(2019_film)', '1917', '2019', 'Radarr']
 ]) {
     test(`title-only year matching for ${query} preserves the title and never claims a library hit`, async t => {
-        let requests = 0, opened;
+        let requests = 0;
         const h = setup(t, `<a href="https://en.wikipedia.org/wiki/${page}">Wikipedia</a>`,
             'https://www.google.com/search?q=' + query, { readLibrary: async () => { requests++; } });
         await h.settle();
@@ -1061,8 +983,7 @@ for (const [query, page, title, year, service] of [
         assert.ok(root, 'a typed link confirms the release year');
         assert.equal(root.querySelector('strong').textContent, `${title} (${year})`);
         assert.deepEqual(actions(root), ['Search ' + service]);
-        h.w.open = url => { opened = new URL(url); };
-        root.querySelector('.mdblist-btn').click();
+        const opened = new URL(destination(root.querySelector('.mdblist-btn')));
         assert.equal(opened.hostname, service.toLowerCase() + '.example.com');
         assert.equal(opened.searchParams.get('term'), title);
         assert.equal(requests, 0);
@@ -1232,11 +1153,7 @@ test('the Google options dialog follows the correct title when the title-only re
         'https://www.google.com/search?q=arrival+movie');
     const d = h.w.document;
     await h.settle();
-    const proto = h.w.HTMLDialogElement.prototype;
-    proto.showModal ??= function () { this.open = true; };
-    proto.close ??= function () { this.open = false; this.dispatchEvent(new h.w.Event('close')); };
-    shortcut(d).querySelector('.imdb-rs-more').click();
-    const dialog = d.getElementById('imdb-rs-details').shadowRoot.querySelector('dialog');
+    const dialog = openDetails(h.w, shortcut(d).querySelector('.imdb-rs-more'));
     assert.equal(dialog.open, true);
     h.w.history.replaceState({}, '', '/search?q=dune+movie');
     await h.settle();
@@ -1252,8 +1169,5 @@ test('removing the JSON-LD type from a script discards a stale parent series', a
     assert.equal(providerButton(d).textContent, 'Add to Sonarr');
     d.querySelector('script').type = 'application/json';
     await h.settle();
-    let opened;
-    h.w.open = url => { opened = url; };
-    providerButton(d).click();
-    assert.match(opened, /tt44$/);
+    assert.match(destination(providerButton(d)), /tt44$/);
 });

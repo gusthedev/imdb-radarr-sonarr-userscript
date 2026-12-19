@@ -4,10 +4,7 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const loaderSource = fs.readFileSync(
-    path.join(__dirname, '..', 'imdb-radarr-sonarr-loader.user.js'),
-    'utf8'
-);
+const loaderSource = fs.readFileSync(path.join(__dirname, '..', 'imdb-radarr-sonarr-loader.user.js'), 'utf8');
 
 const STORAGE = {
     source: 'imdbRsLoader.sharedCore.source.v2',
@@ -38,15 +35,14 @@ const profile = {
     excludedDomains: ['example.com']
 };
 
-function runLoader({ configured = true, storageValues = {}, storage = new Map(Object.entries(storageValues)),
-    response = null, requestFailure = '', hostname = 'www.google.com' } = {}) {
+function runLoader({ configured = true, storage = new Map(), denyRequest = false, hostname = 'www.google.com' } = {}) {
+    if (!(storage instanceof Map)) storage = new Map(Object.entries(storage));
     const requests = [];
     const menus = new Map();
     const alerts = [];
     let syntaxChecks = 0;
     const context = {
         Function: function (source) { syntaxChecks++; return new Function(source); },
-        Date,
         URL,
         location: { hostname },
         console: { error() {}, info() {}, warn() {} },
@@ -58,15 +54,23 @@ function runLoader({ configured = true, storageValues = {}, storage = new Map(Ob
         GM_registerMenuCommand: (label, callback) => menus.set(label, callback),
         GM_xmlhttpRequest(request) {
             requests.push(request);
-            if (requestFailure === 'throw') throw new Error('denied');
-            if (requestFailure === 'network') request.onerror(new Error('offline'));
-            else if (requestFailure === 'timeout') request.ontimeout();
-            else if (response && requests.length === 1) request.onload(response);
+            if (denyRequest) throw new Error('denied');
         }
     };
-    context.globalThis = context;
     vm.runInNewContext(loaderSource, context, { filename: 'loader.user.js' });
-    return { alerts, context, menus, requests, storage, syntaxChecks: () => syntaxChecks };
+    function answer(menu, ...answers) {
+        context.window.prompt = () => answers.shift();
+        menus.get(menu)();
+    }
+    return { alerts, context, menus, requests, storage, answer, syntaxChecks: () => syntaxChecks };
+}
+
+function cachedPage(source, extra = {}) {
+    return runLoader({ storage: { [STORAGE.source]: source, [STORAGE.lastAttempt]: Date.now(), ...extra } });
+}
+
+function download(request, responseText, etag = '') {
+    request.onload({ status: 200, responseText, responseHeaders: etag && `ETag: "${etag}"\r\n` });
 }
 
 test('loader metadata allows IMDb title pages', () => {
@@ -76,7 +80,7 @@ test('loader metadata allows IMDb title pages', () => {
 test('loader leaves X and Twitter inactive even with an old cached core', () => {
     for (const hostname of ['x.com', 'www.x.com', 'twitter.com', 'mobile.twitter.com']) {
         const cached = core('5.6.6');
-        const h = runLoader({ hostname, storageValues: { [STORAGE.source]: cached } });
+        const h = runLoader({ hostname, storage: { [STORAGE.source]: cached } });
         assert.equal(h.context.__coreRuns, undefined);
         assert.equal(h.requests.length, 0);
         assert.equal(h.menus.size, 0);
@@ -100,9 +104,7 @@ test('a fresh browser waits for setup and persists both destinations across upda
     assert.equal(first.context.IMDB_RS_CONFIG, undefined);
     assert.equal(first.requests.length, 0);
     assert.equal(first.storage.size, 0);
-    const answers = ['https://movies.invalid/radarr/', 'http://localhost:8989', '.Private.invalid, '];
-    first.context.window.prompt = () => answers.shift();
-    first.menus.get('Configure Radarr and Sonarr')();
+    first.answer('Configure Radarr and Sonarr', 'https://movies.invalid/radarr/', 'http://localhost:8989', '.Private.invalid, ');
     const options = { configured: false, storage: first.storage };
     const next = runLoader(options);
     assert.equal(next.context.IMDB_RS_CONFIG.radarrBaseUrl, 'https://movies.invalid/radarr');
@@ -113,7 +115,7 @@ test('a fresh browser waits for setup and persists both destinations across upda
 });
 
 test('address setup is atomic and cannot redirect existing credentials', () => {
-    const h = runLoader({ configured: false, storageValues: {
+    const h = runLoader({ configured: false, storage: {
         'imdbRs.library.movie.url': profile.radarrBaseUrl, 'imdbRs.library.movie.key': 'old-secret',
         'imdbRs.library.tv.url': profile.sonarrBaseUrl
     } });
@@ -121,10 +123,7 @@ test('address setup is atomic and cannot redirect existing credentials', () => {
     assert.equal(saved.radarrBaseUrl, profile.radarrBaseUrl);
     assert.equal(saved.sonarrBaseUrl, profile.sonarrBaseUrl);
     assert.equal(JSON.stringify(saved).includes('old-secret'), false);
-    const configure = (...answers) => {
-        h.context.window.prompt = () => answers.shift();
-        h.menus.get('Configure Radarr and Sonarr')();
-    };
+    const configure = (...answers) => h.answer('Configure Radarr and Sonarr', ...answers);
     for (const invalid of [null, 'file:///tmp', 'https://user:pass@host', 'https://host?key=1', 'https://host#key']) {
         configure('https://new.invalid', invalid, '');
         assert.equal(h.storage.get(profileKey), saved);
@@ -163,57 +162,47 @@ test('loader fetches the current branch through GitHub API raw media', () => {
 
 test('cold install validates, caches, and starts the core', () => {
     const next = core('5.4.0');
-    const harness = runLoader({
-        response: { status: 200, responseText: next, responseHeaders: 'etag: "540"\r\n' }
-    });
-    assert.deepEqual(Array.from(harness.context.__coreRuns), ['5.4.0']);
+    const harness = runLoader();
+    download(harness.requests[0], next, '540');
+    assert.deepEqual([...harness.context.__coreRuns], ['5.4.0']);
     assert.equal(harness.storage.get(STORAGE.source), next);
     assert.equal(harness.storage.get(STORAGE.etag), '"540"');
 });
 
 test('fresh cache starts synchronously without a request', () => {
-    const current = core('5.3.5');
-    const harness = runLoader({
-        storageValues: { [STORAGE.source]: current, [STORAGE.lastAttempt]: Date.now() }
-    });
-    assert.deepEqual(Array.from(harness.context.__coreRuns), ['5.3.5']);
+    const harness = cachedPage(core('5.3.5'));
+    assert.deepEqual([...harness.context.__coreRuns], ['5.3.5']);
     assert.equal(harness.requests.length, 0);
 });
 
 test('missing core retries immediately despite a recent failed attempt', () => {
     const next = core('5.4.1');
-    const harness = runLoader({
-        storageValues: { [STORAGE.lastAttempt]: Date.now() },
-        response: { status: 200, responseText: next, responseHeaders: 'etag: "541"\r\n' }
-    });
+    const harness = runLoader({ storage: { [STORAGE.lastAttempt]: Date.now() } });
+    download(harness.requests[0], next, '541');
     assert.equal(harness.requests.length, 1);
-    assert.deepEqual(Array.from(harness.context.__coreRuns), ['5.4.1']);
+    assert.deepEqual([...harness.context.__coreRuns], ['5.4.1']);
     assert.equal(harness.storage.get(STORAGE.source), next);
 });
 
-test('loader 1.4 migrates past the legacy core cache immediately', () => {
-    const legacy = core('5.4.1');
+test('the legacy cache cannot delay a new download', () => {
     const next = core('5.5.0');
-    const harness = runLoader({
-        storageValues: {
-            'imdbRsLoader.sharedCore.source.v1': legacy,
-            'imdbRsLoader.sharedCore.lastAttempt.v1': Date.now()
-        },
-        response: { status: 200, responseText: next, responseHeaders: 'etag: "550"\r\n' }
-    });
+    const harness = runLoader({ storage: {
+        'imdbRsLoader.sharedCore.source.v1': core('5.4.1'),
+        'imdbRsLoader.sharedCore.lastAttempt.v1': Date.now()
+    } });
+    download(harness.requests[0], next, '550');
     assert.equal(harness.requests.length, 1);
-    assert.deepEqual(Array.from(harness.context.__coreRuns), ['5.5.0']);
+    assert.deepEqual([...harness.context.__coreRuns], ['5.5.0']);
     assert.equal(harness.storage.get(STORAGE.source), next);
 });
 
 test('warm update is saved with rollback without double execution', () => {
     const current = core('5.3.5');
     const next = core('5.4.0');
-    const harness = runLoader({
-        storageValues: { [STORAGE.source]: current, [STORAGE.etag]: '"535"', [STORAGE.lastAttempt]: 0 },
-        response: { status: 200, responseText: next, responseHeaders: 'etag: "540"\r\n' }
-    });
-    assert.deepEqual(Array.from(harness.context.__coreRuns), ['5.3.5']);
+    const harness = cachedPage(current, { [STORAGE.etag]: '"535"', [STORAGE.lastAttempt]: 0 });
+    assert.equal(harness.requests[0].headers['If-None-Match'], '"535"');
+    download(harness.requests[0], next, '540');
+    assert.deepEqual([...harness.context.__coreRuns], ['5.3.5']);
     assert.equal(harness.storage.get(STORAGE.source), next);
     assert.equal(harness.storage.get(STORAGE.fallback), current);
 });
@@ -221,26 +210,16 @@ test('warm update is saved with rollback without double execution', () => {
 test('runtime failure restores the rollback core', () => {
     const broken = core('5.4.0', "throw new Error('broken');");
     const fallback = core('5.3.5');
-    const harness = runLoader({
-        storageValues: {
-            [STORAGE.source]: broken,
-            [STORAGE.fallback]: fallback,
-            [STORAGE.lastAttempt]: Date.now()
-        }
-    });
-    assert.deepEqual(Array.from(harness.context.__coreRuns), ['5.4.0', '5.3.5']);
+    const harness = cachedPage(broken, { [STORAGE.fallback]: fallback });
+    assert.deepEqual([...harness.context.__coreRuns], ['5.4.0', '5.3.5']);
     assert.equal(harness.storage.get(STORAGE.source), fallback);
     assert.equal(harness.storage.has(STORAGE.fallback), false);
     assert.equal(harness.storage.has(STORAGE.rejected), true);
 });
 
 test('manual update bypasses caches and status reports all slots', () => {
-    const current = core('5.3.5');
-    const harness = runLoader({
-        storageValues: { [STORAGE.source]: current, [STORAGE.etag]: '"535"', [STORAGE.lastAttempt]: Date.now() }
-    });
-    harness.menus.get('Check for shared-core updates now')();
-    const request = harness.requests.at(-1);
+    const harness = cachedPage(core('5.3.5'), { [STORAGE.etag]: '"535"' });
+    const request = beginUpdate(harness);
     assert.match(request.url, /[?&]tm_refresh=\d+$/);
     assert.equal(request.headers['Cache-Control'], 'no-cache');
     request.onload({ status: 304, responseHeaders: '' });
@@ -250,10 +229,7 @@ test('manual update bypasses caches and status reports all slots', () => {
 });
 
 test('ambiguous IMDb preference cycles and persists', () => {
-    const current = core('5.3.5');
-    const harness = runLoader({
-        storageValues: { [STORAGE.source]: current, [STORAGE.lastAttempt]: Date.now() }
-    });
+    const harness = cachedPage(core('5.3.5'));
     harness.menus.get('Cycle ambiguous IMDb action')();
     assert.equal(harness.storage.get(STORAGE.ambiguous), 'radarr');
     assert.match(harness.alerts.at(-1), /radarr/);
@@ -265,89 +241,81 @@ test('ambiguous IMDb preference cycles and persists', () => {
 
 test('network failure retains the cached core', () => {
     const current = core('5.3.5');
-    const harness = runLoader({
-        storageValues: { [STORAGE.source]: current, [STORAGE.lastAttempt]: 0 },
-        requestFailure: 'network'
-    });
-    assert.deepEqual(Array.from(harness.context.__coreRuns), ['5.3.5']);
+    const harness = cachedPage(current, { [STORAGE.lastAttempt]: 0 });
+    harness.requests[0].onerror(new Error('offline'));
+    assert.deepEqual([...harness.context.__coreRuns], ['5.3.5']);
     assert.equal(harness.storage.get(STORAGE.source), current);
 });
 
 test('a silent non-initializing core is rejected', () => {
     const broken = core('5.4.0', '', false);
-    const harness = runLoader({
-        storageValues: { [STORAGE.source]: broken, [STORAGE.lastAttempt]: Date.now() }
-    });
-    assert.deepEqual(Array.from(harness.context.__coreRuns), ['5.4.0']);
+    const harness = cachedPage(broken);
+    assert.deepEqual([...harness.context.__coreRuns], ['5.4.0']);
     assert.equal(harness.storage.has(STORAGE.source), false);
 });
-
 
 test('a rejected update remains rejected after another page starts the restored core', () => {
     const broken = core('9.0.0', "throw new Error('broken');");
     const good = core('8.0.0');
-    const first = runLoader({ storageValues: {
-        [STORAGE.source]: broken, [STORAGE.fallback]: good, [STORAGE.lastAttempt]: Date.now()
-    }});
+    const first = cachedPage(broken, { [STORAGE.fallback]: good });
     const rejected = first.storage.get(STORAGE.rejected);
     assert.ok(rejected);
-    const second = runLoader({ storageValues: { ...Object.fromEntries(first.storage), [STORAGE.lastAttempt]: 0 },
-        response: { status: 200, responseText: broken, responseHeaders: '' }
-    });
+    first.storage.set(STORAGE.lastAttempt, 0);
+    const second = runLoader({ storage: first.storage });
+    download(second.requests[0], broken);
     assert.equal(second.storage.get(STORAGE.source), good);
     assert.equal(second.storage.get(STORAGE.rejected), rejected);
 });
 
-
 test('library requests are read-only, coalesced, sanitized, and cached across page loads', async () => {
-    const config = { [STORAGE.source]: core('8.0.0'), [STORAGE.lastAttempt]: Date.now(),
-        'imdbRs.library.movie.url': 'https://radarr.example.com', 'imdbRs.library.movie.key': 'local-test-key' };
-    const harness = runLoader({ storageValues: config });
-    const first = harness.context.IMDB_RS_CONFIG.readLibrary('movie');
-    const second = harness.context.IMDB_RS_CONFIG.readLibrary('movie');
+    const { tab, read, cacheKey } = libraryTabs();
+    const harness = tab();
+    const first = read(harness);
+    const second = read(harness);
     assert.equal(harness.requests.length, 1);
     assert.equal(first, second);
     const request = harness.requests[0];
     assert.equal(request.method, 'GET');
     assert.equal(request.url, 'https://radarr.example.com/api/v3/movie');
-    assert.equal(request.headers['X-Api-Key'], 'local-test-key');
+    assert.equal(request.headers['X-Api-Key'], 'old-key');
     request.onload({ status: 200, responseText: JSON.stringify([{ id: 7, tmdbId: 123, titleSlug: 'film', path: '/private', apiKey: 'secret', hasFile: true }]) });
     const result = await first;
     assert.equal(result.rows[0].tmdbId, 123);
     assert.equal(result.rows[0].path, undefined);
     assert.equal(result.rows[0].apiKey, undefined);
-    const next = runLoader({ storageValues: Object.fromEntries(harness.storage) });
-    const cached = await next.context.IMDB_RS_CONFIG.readLibrary('movie');
+    const next = tab();
+    const cached = await read(next);
     assert.equal(cached.state, 'ready');
-    assert.equal(cached.at, harness.storage.get('imdbRs.library.movie.cache.v2').at);
+    assert.equal(cached.at, harness.storage.get(cacheKey).at);
     assert.equal(next.requests.length, 0);
 });
 
-test('offline and login HTML responses are unknown, never an empty library', async () => {
-    const harness = runLoader({ storageValues: { [STORAGE.source]: core('8.0.0'), [STORAGE.lastAttempt]: Date.now(),
-        'imdbRs.library.tv.url': 'https://sonarr.example.com', 'imdbRs.library.tv.key': 'local-test-key' } });
-    const read = harness.context.IMDB_RS_CONFIG.readLibrary('tv');
-    harness.requests[0].onload({ status: 200, responseText: '<html>Login required</html>' });
-    assert.equal((await read).state, 'unavailable');
-    assert.equal((await harness.context.IMDB_RS_CONFIG.readLibrary('tv')).state, 'unavailable');
-    assert.equal(harness.requests.length, 1);
+test('login pages and invalid library rows never cache empty or partial results', async () => {
+    const { tab, read, cacheKey } = libraryTabs('tv');
+    for (const responseText of ['<html>Login required</html>', '{}', '[{"id":1},null]', '[{"id":0}]']) {
+        const page = tab();
+        const pending = read(page);
+        page.requests[0].onload({ status: 200, responseText });
+        assert.equal((await pending).state, 'unavailable');
+        assert.equal((await read(page)).state, 'unavailable');
+        assert.equal(page.requests.length, 1);
+        assert.equal(page.storage.has(cacheKey), false);
+    }
 });
 
 test('manual refresh replaces pending loader reads and prevents stale cache writes', async () => {
-    const cacheKey = 'imdbRs.library.movie.cache.v2';
-    const h = runLoader({ storageValues: { [STORAGE.source]: core('8.0.0'), [STORAGE.lastAttempt]: Date.now(),
-        'imdbRs.library.movie.url': 'https://radarr.example.com', 'imdbRs.library.movie.key': 'local-test-key' } });
-    const read = () => h.context.IMDB_RS_CONFIG.readLibrary('movie');
-    const old = read();
+    const { tab, read, reply, cacheKey } = libraryTabs();
+    const h = tab();
+    const old = read(h);
     h.menus.get('Refresh library status')();
-    const fresh = read();
+    const fresh = read(h);
     assert.notEqual(fresh, old, 'manual refresh must not reuse the old promise');
     assert.equal(h.requests.length, 2);
-    h.requests[0].onload({ status: 200, responseText: '[{"id":1}]' });
+    reply(h.requests[0], 1);
     await old;
     assert.equal(h.storage.has(cacheKey), false, 'old response must not repopulate the cache');
-    assert.equal(read(), fresh, 'old cleanup must not remove the fresh pending request');
-    h.requests[1].onload({ status: 200, responseText: '[{"id":2}]' });
+    assert.equal(read(h), fresh, 'old cleanup must not remove the fresh pending request');
+    reply(h.requests[1], 2);
     await fresh;
     assert.equal(h.storage.get(cacheKey).rows[0].id, 2);
 });
@@ -355,18 +323,14 @@ test('manual refresh replaces pending loader reads and prevents stale cache writ
 function libraryTabs(type = 'movie') {
     const prefix = 'imdbRs.library.' + type;
     const url = type === 'movie' ? profile.radarrBaseUrl : profile.sonarrBaseUrl;
-    const storage = new Map(Object.entries({
-        [STORAGE.source]: core('8.0.0'), [STORAGE.lastAttempt]: Date.now(),
-        [prefix + '.url']: url, [prefix + '.key']: 'old-key'
-    }));
+    const other = cachedPage(core('8.0.0'), { [prefix + '.url']: url, [prefix + '.key']: 'old-key' });
+    const { storage } = other;
     const tab = () => runLoader({ storage });
-    const other = tab();
     const configure = (address, key = '') => {
         const answers = address ? [address, key] : [''];
         if (type === 'movie') answers.push('');
         else answers.unshift('');
-        other.context.window.prompt = () => answers.shift();
-        other.menus.get('Configure library status')();
+        other.answer('Configure library status', ...answers);
     };
     const read = page => page.context.IMDB_RS_CONFIG.readLibrary(type);
     const reply = (request, id) => request.onload({ status: 200, responseText: JSON.stringify([{ id }]) });
@@ -524,18 +488,18 @@ function beginUpdate(page) {
 }
 
 function manualUpdate(page, source) {
-    beginUpdate(page).onload({ status: 200, responseText: source, responseHeaders: 'ETag: "next"\r\n' });
+    download(beginUpdate(page), source, 'next');
 }
 
 test('first good startup retires the fallback, old signatures and both legacy sources', () => {
     const current = core('1.1.0');
-    const page = runLoader({ storageValues: {
-        [STORAGE.source]: current, [STORAGE.fallback]: core('1.0.0'), [STORAGE.lastAttempt]: Date.now(),
+    const page = cachedPage(current, {
+        [STORAGE.fallback]: core('1.0.0'),
         'imdbRsLoader.sharedCore.source.v1': core('0.9.0'),
         'imdbRsLoader.sharedCore.fallbackSource.v1': core('0.8.0'),
         'imdbRsLoader.sharedCore.startedSignature.v2': 'obsolete',
         [STORAGE.etag]: '"current"', [STORAGE.ambiguous]: 'radarr'
-    } });
+    });
     assert.deepEqual([...page.storage.values()].filter(x => String(x).startsWith('// ==UserScript==')), [current]);
     assert.equal(page.storage.has('imdbRsLoader.sharedCore.startedSignature.v2'), false);
     assert.equal(page.storage.get(STORAGE.etag), '"current"');
@@ -546,9 +510,7 @@ test('first good startup retires the fallback, old signatures and both legacy so
 
 test('a corrupt pending download restores the good copy before retiring it', () => {
     const good = core('1.0.0');
-    const page = runLoader({ storageValues: {
-        [STORAGE.source]: 'not a core', [STORAGE.fallback]: good, [STORAGE.lastAttempt]: Date.now()
-    } });
+    const page = cachedPage('not a core', { [STORAGE.fallback]: good });
     assert.equal(page.storage.get(STORAGE.source), good);
     assert.equal(page.storage.has(STORAGE.fallback), false);
     assert.deepEqual([...page.context.__coreRuns], ['1.0.0']);
@@ -556,11 +518,11 @@ test('a corrupt pending download restores the good copy before retiring it', () 
 
 test('an unchanged response avoids reparsing and rewriting the active core', () => {
     const source = core('1.0.0');
-    const page = runLoader({ storageValues: { [STORAGE.source]: source, [STORAGE.lastAttempt]: 0 } });
+    const page = cachedPage(source, { [STORAGE.lastAttempt]: 0 });
     const writes = [];
     const set = page.storage.set.bind(page.storage);
     page.storage.set = (key, value) => { writes.push(key); return set(key, value); };
-    page.requests[0].onload({ status: 200, responseText: source, responseHeaders: 'etag: "new"' });
+    page.requests[0].onload({ status: 200, responseText: source, responseHeaders: 'Date: now\r\netag: "new"\r\nVary: Accept' });
     assert.equal(page.syntaxChecks(), 1);
     assert.ok(!writes.includes(STORAGE.source));
     assert.equal(page.storage.get(STORAGE.etag), '"new"');
@@ -568,8 +530,7 @@ test('an unchanged response avoids reparsing and rewriting the active core', () 
 
 for (const failure of ['abort', 'throw']) test('the updater can retry after ' + failure, () => {
     const good = core('1.0.0');
-    const page = runLoader({ storageValues: { [STORAGE.source]: good, [STORAGE.lastAttempt]: 0 },
-        requestFailure: failure });
+    const page = runLoader({ storage: { [STORAGE.source]: good }, denyRequest: failure === 'throw' });
     if (failure === 'abort') page.requests[0].onabort();
     page.menus.get('Check for shared-core updates now')();
     assert.equal(page.requests.length, 2);
@@ -584,7 +545,7 @@ for (const failure of ['abort', 'throw']) test('the updater can retry after ' + 
 test('a cold tab can adopt another tab’s successful install when its own request fails', () => {
     const first = runLoader();
     const second = runLoader({ storage: first.storage });
-    first.requests[0].onload({ status: 200, responseText: core('1.0.0') });
+    download(first.requests[0], core('1.0.0'));
     second.requests[0].ontimeout();
     assert.deepEqual([...second.context.__coreRuns], ['1.0.0']);
 });
@@ -593,18 +554,16 @@ test('consecutive downloads before reload keep the running core for offline roll
     const good = core('1.0.0');
     const pending = core('1.1.0', "throw new Error('never started');");
     const broken = core('1.2.0', "throw new Error('broken');");
-    const page = runLoader({
-        storageValues: { [STORAGE.source]: good, [STORAGE.lastAttempt]: 0 },
-        response: { status: 200, responseText: pending }
-    });
+    const page = cachedPage(good, { [STORAGE.lastAttempt]: 0 });
+    download(page.requests[0], pending);
     manualUpdate(page, broken);
-    assert.deepEqual(Array.from(page.context.__coreRuns), ['1.0.0']);
+    assert.deepEqual([...page.context.__coreRuns], ['1.0.0']);
     assert.equal(page.storage.get(STORAGE.source), broken);
     page.menus.get('Show shared-core status')();
     assert.match(page.alerts.at(-1), /Rollback: 1\.0\.0/);
 
-    const reload = runLoader({ storageValues: Object.fromEntries(page.storage), requestFailure: 'network' });
-    assert.deepEqual(Array.from(reload.context.__coreRuns), ['1.2.0', '1.0.0']);
+    const reload = runLoader({ storage: page.storage });
+    assert.deepEqual([...reload.context.__coreRuns], ['1.2.0', '1.0.0']);
     assert.equal(reload.storage.get(STORAGE.source), good);
     assert.equal(reload.storage.has(STORAGE.fallback), false);
     assert.equal(reload.storage.has(STORAGE.etag), false);
@@ -614,27 +573,27 @@ test('consecutive downloads before reload keep the running core for offline roll
 
 test('a successfully started update becomes the next rollback even after a repeated download', () => {
     const second = core('1.1.0');
-    const first = runLoader({ storageValues: { [STORAGE.source]: core('1.0.0'), [STORAGE.lastAttempt]: Date.now() } });
+    const first = cachedPage(core('1.0.0'));
     manualUpdate(first, second);
-    const page = runLoader({ storageValues: Object.fromEntries(first.storage) });
+    const page = runLoader({ storage: first.storage });
     const broken = core('1.2.0', "throw new Error('broken');");
     manualUpdate(page, broken);
     manualUpdate(page, broken);
-    assert.deepEqual(Array.from(page.context.__coreRuns), ['1.1.0']);
+    assert.deepEqual([...page.context.__coreRuns], ['1.1.0']);
     assert.equal(page.storage.get(STORAGE.fallback), second);
-    const reload = runLoader({ storageValues: Object.fromEntries(page.storage) });
-    assert.deepEqual(Array.from(reload.context.__coreRuns), ['1.2.0', '1.1.0']);
+    const reload = runLoader({ storage: page.storage });
+    assert.deepEqual([...reload.context.__coreRuns], ['1.2.0', '1.1.0']);
     assert.equal(reload.storage.get(STORAGE.source), second);
 });
 
 test('another tab can confirm a pending update while an older tab is checking for the next one', () => {
-    const page = runLoader({ storageValues: { [STORAGE.source]: core('1.0.0'), [STORAGE.lastAttempt]: Date.now() } });
+    const page = cachedPage(core('1.0.0'));
     const { storage } = page;
     const second = core('1.1.0');
     manualUpdate(page, second);
     const next = beginUpdate(page);
     runLoader({ storage });
-    next.onload({ status: 200, responseText: core('1.1.0', 'throw Error("different bytes");') });
+    download(next, core('1.1.0', 'throw Error("different bytes");'));
     manualUpdate(page, core('1.2.0', '', false));
     assert.equal(storage.get(STORAGE.fallback), second);
     const reload = runLoader({ storage });
@@ -644,18 +603,18 @@ test('another tab can confirm a pending update while an older tab is checking fo
 
 test('late replies cannot undo a newer download or restore a failed update after rollback', () => {
     const good = core('1.0.0');
-    const a = runLoader({ storageValues: { [STORAGE.source]: good, [STORAGE.lastAttempt]: Date.now() } });
+    const a = cachedPage(good);
     const { storage } = a;
     const b = runLoader({ storage });
     const delayed = beginUpdate(a);
     const broken = core('1.1.0', 'throw Error("broken");');
     manualUpdate(b, broken);
-    delayed.onload({ status: 200, responseText: core('1.0.1'), responseHeaders: 'ETag: "late"' });
+    download(delayed, core('1.0.1'), 'late');
     assert.equal(storage.get(STORAGE.source), broken);
     assert.equal(storage.get(STORAGE.etag), '"next"');
     const pending = beginUpdate(b);
     runLoader({ storage });
-    pending.onload({ status: 200, responseText: core('1.2.0') });
+    download(pending, core('1.2.0'));
     assert.equal(storage.get(STORAGE.source), good);
     assert.equal(storage.has(STORAGE.fallback), false);
     assert.equal(storage.has(STORAGE.etag), false);
@@ -665,9 +624,7 @@ test('late replies cannot undo a newer download or restore a failed update after
 test('a core throwing after registering its instance cannot block the working rollback', () => {
     const good = core('1.0.0');
     const broken = core('1.1.0') + '\nthrow Error("startup failed");';
-    const page = runLoader({ storageValues: {
-        [STORAGE.source]: broken, [STORAGE.fallback]: good, [STORAGE.lastAttempt]: Date.now()
-    } });
+    const page = cachedPage(broken, { [STORAGE.fallback]: good });
     assert.deepEqual([...page.context.__coreRuns], ['1.1.0', '1.0.0']);
     assert.equal(page.storage.get(STORAGE.source), good);
     page.menus.get('Show shared-core status')();
@@ -676,9 +633,7 @@ test('a core throwing after registering its instance cannot block the working ro
 
 test('withdrawing an untried update leaves only the restored working core', () => {
     const good = core('1.0.0'), older = core('0.9.0');
-    const page = runLoader({ storageValues: {
-        [STORAGE.source]: good, [STORAGE.fallback]: older, [STORAGE.lastAttempt]: Date.now()
-    } });
+    const page = cachedPage(good, { [STORAGE.fallback]: older });
     manualUpdate(page, core('1.1.0'));
     manualUpdate(page, good);
     assert.equal(page.storage.get(STORAGE.source), good);
@@ -689,22 +644,21 @@ test('concurrent cold installs both start without waiting for another page to re
     const a = runLoader();
     const b = runLoader({ storage: a.storage });
     for (const page of [a, b]) {
-        page.requests[0].onload({ status: 200, responseText: core('1.0.0') });
+        download(page.requests[0], core('1.0.0'));
         assert.deepEqual([...(page.context.__coreRuns || [])], ['1.0.0']);
     }
     assert.equal(a.storage.has(STORAGE.fallback), false);
 });
 
 test('warm startup validates cached source only once', () => {
-    const h = runLoader({ storageValues: { [STORAGE.source]: core('9.0.0'), [STORAGE.fallback]: core('8.9.0'),
-        [STORAGE.lastAttempt]: Date.now() } });
+    const h = cachedPage(core('9.0.0'), { [STORAGE.fallback]: core('8.9.0') });
     assert.equal(h.syntaxChecks(), 1);
     assert.equal(h.requests.length, 0);
 });
 
 test('excluded sites skip all loader work and preserve the good cached core', () => {
     const source = core('5.6.13');
-    const h = runLoader({ hostname: 'www.example.com.', storageValues: { [STORAGE.source]: source } });
+    const h = runLoader({ hostname: 'www.example.com.', storage: { [STORAGE.source]: source } });
     assert.equal(h.syntaxChecks(), 0);
     assert.equal(h.requests.length, 0);
     assert.equal(h.menus.size, 0);
@@ -713,9 +667,9 @@ test('excluded sites skip all loader work and preserve the good cached core', ()
 
 test('type memory only accepts IMDb title IDs confirmed on IMDb and expires after 90 days', () => {
     const key = 'imdbRs.titleTypes.v1';
-    const storageValues = { [STORAGE.source]: core('5.7.0'), [STORAGE.lastAttempt]: Date.now(),
+    const storage = { [STORAGE.source]: core('5.7.0'), [STORAGE.lastAttempt]: Date.now(),
         [key]: { tt8: { type: 'tv', at: Date.now() - 90 * 86400000 } } };
-    const h = runLoader({ hostname: 'www.imdb.com', storageValues });
+    const h = runLoader({ hostname: 'www.imdb.com', storage });
     const config = h.context.IMDB_RS_CONFIG;
     assert.equal(config.getTitleType('tt8'), undefined);
     config.rememberTitleType('Title', 'movie');
@@ -723,7 +677,7 @@ test('type memory only accepts IMDb title IDs confirmed on IMDb and expires afte
     config.rememberTitleType('tt7', 'movie');
     assert.deepEqual(Object.keys(h.storage.get(key)), ['tt7']);
     assert.deepEqual(Object.keys(h.storage.get(key).tt7).sort(), ['at', 'type']);
-    const search = runLoader({ hostname: 'notimdb.com', storageValues: Object.fromEntries(h.storage) });
+    const search = runLoader({ hostname: 'notimdb.com', storage: h.storage });
     search.context.IMDB_RS_CONFIG.rememberTitleType('tt7', 'tv');
     assert.equal(search.context.IMDB_RS_CONFIG.getTitleType('tt7'), 'movie');
     assert.equal(search.requests.length, 0);
@@ -732,7 +686,7 @@ test('type memory only accepts IMDb title IDs confirmed on IMDb and expires afte
 test('type memory evicts the oldest ID when full', () => {
     const key = 'imdbRs.titleTypes.v1';
     const rows = Array.from({ length: 500 }, (_, i) => ['tt' + i, { type: 'movie', at: Date.now() }]);
-    const h = runLoader({ hostname: 'imdb.com', storageValues: { [key]: Object.fromEntries(rows) } });
+    const h = runLoader({ hostname: 'imdb.com', storage: { [key]: Object.fromEntries(rows) } });
     const config = h.context.IMDB_RS_CONFIG;
     config.rememberTitleType('tt501', 'tv');
     assert.equal(config.getTitleType('tt0'), undefined);
@@ -741,14 +695,10 @@ test('type memory evicts the oldest ID when full', () => {
 });
 
 test('configuring two services is atomic and never reuses a key at a new address', () => {
-    const url = 'https://radarr.example.com';
+    const url = profile.radarrBaseUrl;
     const urlKey = 'imdbRs.library.movie.url', secretKey = 'imdbRs.library.movie.key';
-    const h = runLoader({ storageValues: { [urlKey]: url, [secretKey]: 'first',
-        [STORAGE.source]: core('5.7.0'), [STORAGE.lastAttempt]: Date.now() } });
-    const configure = (...inputs) => {
-        h.context.window.prompt = () => inputs.shift();
-        h.menus.get('Configure library status')();
-    };
+    const h = cachedPage(core('5.7.0'), { [urlKey]: url, [secretKey]: 'first' });
+    const configure = (...inputs) => h.answer('Configure library status', ...inputs);
     configure(url, 'changed', null);
     assert.equal(h.storage.get(secretKey), 'first');
     configure('https://other.example.com', '');
@@ -760,9 +710,9 @@ test('configuring two services is atomic and never reuses a key at a new address
 });
 
 test('the in-page update action uses the same manual cache bypass as the menu', () => {
-    const h = runLoader({ storageValues: { [STORAGE.source]: core('5.6.13'), [STORAGE.lastAttempt]: Date.now(),
-        [STORAGE.etag]: 'before' }, response: { status: 200, responseText: core('5.7.0') } });
+    const h = cachedPage(core('5.6.13'), { [STORAGE.etag]: 'before' });
     h.context.IMDB_RS_CONFIG.checkForUpdate();
+    download(h.requests[0], core('5.7.0'));
     assert.equal(h.requests.length, 1);
     assert.equal(h.requests[0].headers['If-None-Match'], undefined);
     assert.match(h.storage.get(STORAGE.source), /5\.7\.0/);
@@ -788,7 +738,7 @@ test('only a local page can expose the setup command and it uses the existing pr
 
 test('metadata outside the header and duplicate versions cannot replace a working core', () => {
     const source = core('1.0.0');
-    const page = runLoader({ storageValues: { [STORAGE.source]: source, [STORAGE.lastAttempt]: Date.now() } });
+    const page = cachedPage(source);
     const next = core('1.1.0');
     for (const invalid of [next.replace('// @version', '// @version 2.0.0\n// @version'),
         next.replace('// @version', '// ==/UserScript==\n// @version'), 'not a header\n' + next]) {
@@ -801,8 +751,7 @@ test('metadata outside the header and duplicate versions cannot replace a workin
 test('a pending fallback is preserved if another tab stages an update during startup', () => {
     const newer = core('1.1.0');
     const current = core('1.0.0', 'GM_setValue("imdbRsLoader.sharedCore.source.v2", ' + JSON.stringify(newer) + ');');
-    const page = runLoader({ storageValues: { [STORAGE.source]: current,
-        [STORAGE.fallback]: core('0.9.0'), [STORAGE.lastAttempt]: Date.now() } });
+    const page = cachedPage(current, { [STORAGE.fallback]: core('0.9.0') });
     assert.equal(page.storage.get(STORAGE.source), newer);
     assert.ok(page.storage.has(STORAGE.fallback));
 });

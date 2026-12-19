@@ -1,54 +1,26 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { execFileSync, spawnSync } = require('node:child_process');
-const { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
-const { tmpdir } = require('node:os');
-const { dirname, join, resolve } = require('node:path');
-const { pathToFileURL } = require('node:url');
+const { spawnSync } = require('node:child_process');
+const { copyFileSync, mkdirSync, readFileSync } = require('node:fs');
+const { join, resolve } = require('node:path');
 const test = require('node:test');
+const { coreRepo, core, script } = require('../test-support/core-fixture.cjs');
 
 const coreFile = 'imdb-radarr-sonarr.user.js';
-const script = resolve(__dirname, '../scripts/check-shared-core-version.cjs');
 const workflow = readFileSync(resolve(__dirname, '../.github/workflows/ci.yml'), 'utf8');
 const step = workflow.match(/^      - name: Check shared-core version\n([\s\S]*?)(?=^      - |$(?![\s\S]))/m)?.[1];
 assert.ok(step, 'CI must include the shared-core version step');
 const run = step.match(/^        run: \|\n([\s\S]*)/m)?.[1].replace(/^          /gm, '');
 assert.ok(run, 'Exercise the actual CI shell commands');
 
-const core = (version, body = '', runtime = version) =>
-    `// ==UserScript==\n// @version ${version}\n// ==/UserScript==\nconst CORE_VERSION = '${runtime}';\n${body}\n`;
+const original = '\n'.repeat(12) + '// original behavior';
 
 function fixture(t) {
-    const root = mkdtempSync(join(tmpdir(), 'ci-workflow-'));
-    t.after(() => rmSync(root, { recursive: true, force: true }));
-    const repo = join(root, 'repo');
-    mkdirSync(repo);
-    const gitAt = (cwd, ...args) => execFileSync('git', args, {
-        cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']
-    }).trim();
-    const git = (...args) => gitAt(repo, ...args);
-    const identity = ['-c', 'user.name=Workflow Test', '-c', 'user.email=workflow@example.invalid'];
-    git('init', '-q', '--initial-branch=main');
-    const commit = files => {
-        for (const [file, content] of Object.entries(files)) {
-            const path = join(repo, file);
-            mkdirSync(dirname(path), { recursive: true });
-            writeFileSync(path, content);
-        }
-        git('add', '.');
-        git(...identity, 'commit', '--no-gpg-sign', '-qm', 'fixture');
-        return git('rev-parse', 'HEAD');
-    };
-    const base = commit({ [coreFile]: core('1.2.3', '\n'.repeat(12) + '// original behavior') });
-    const merge = branch => {
-        git(...identity, 'merge', '--no-ff', '--no-gpg-sign', '-qm', 'merge fixture', branch);
-        return git('rev-parse', 'HEAD');
-    };
+    const repo = coreRepo(t, coreFile, core('1.2.3', original));
     const check = (eventName, event, candidate) => {
-        const checkout = join(root, 'checkout');
-        git('clone', '-q', '--depth=1', pathToFileURL(repo).href, checkout);
-        assert.equal(gitAt(checkout, 'rev-parse', 'HEAD'), candidate);
+        const { cwd: checkout, git } = repo.shallowClone();
+        assert.equal(git('rev-parse', 'HEAD'), candidate);
         mkdirSync(join(checkout, 'scripts'));
         copyFileSync(script, join(checkout, 'scripts/check-shared-core-version.cjs'));
         const context = { github: { event, sha: candidate } };
@@ -61,12 +33,12 @@ function fixture(t) {
             cwd: checkout, env, encoding: 'utf8'
         });
         assert.ifError(result.error);
-        assert.equal(gitAt(checkout, 'rev-parse', '--is-shallow-repository'), 'true');
+        assert.equal(git('rev-parse', '--is-shallow-repository'), 'true');
         // Only the candidate and selected base snapshots should be present.
-        assert.ok(Number(gitAt(checkout, 'rev-list', '--all', '--count')) <= 2);
+        assert.ok(Number(git('rev-list', '--all', '--count')) <= 2);
         return result;
     };
-    return { git, commit, merge, base, check };
+    return { ...repo, check };
 }
 
 test('CI runs the guard unconditionally for PRs and main pushes with read-only permissions', () => {
@@ -94,7 +66,7 @@ test('PR cannot use an inherited main version bump to excuse its own unversioned
     f.git('switch', '-qc', 'feature');
     f.commit({ [coreFile]: core('1.2.3', '\n'.repeat(12) + '// changed behavior') });
     f.git('switch', '-q', 'main');
-    const base = f.commit({ [coreFile]: core('1.2.4', '\n'.repeat(12) + '// original behavior') });
+    const base = f.commit({ [coreFile]: core('1.2.4', original) });
     const candidate = f.merge('feature');
     const result = f.check('pull_request', { pull_request: { base: { sha: base } } }, candidate);
     assert.equal(result.status, 1);
@@ -122,7 +94,7 @@ test('push passes when a version bump occurs before the last commit in the pushe
 for (const eventName of ['pull_request', 'push']) {
     test(`${eventName} rejects a metadata-only bump with a stale runtime version`, t => {
         const f = fixture(t);
-        const candidate = f.commit({ [coreFile]: core('1.2.4', '\n'.repeat(12) + '// original behavior', '1.2.3') });
+        const candidate = f.commit({ [coreFile]: core('1.2.4', original, '1.2.3') });
         const event = eventName === 'pull_request'
             ? { pull_request: { base: { sha: f.base } } }
             : { before: f.base };

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Smart + Global)
 // @namespace    http://tampermonkey.net/
-// @version      5.8.5
+// @version      5.8.6
 // @updateURL    https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @description  Loads the shared IMDb/TMDB/TVDB-to-Radarr/Sonarr script with private local configuration.
@@ -77,17 +77,19 @@
     if (!savedProfile) GM_setValue(PROFILE_KEY, { radarrBaseUrl, sonarrBaseUrl, excludedDomains });
 
     // These are supplied only by the trusted core on an IMDb title page.
+    const libraryTypes = ['movie', 'tv'];
     const TYPE_KEY = 'imdbRs.titleTypes.v1';
     const TYPE_TTL = 90 * 24 * 60 * 60_000;
     let titleTypes;
     function getTitleType(id) {
         titleTypes ??= GM_getValue(TYPE_KEY, {});
         const entry = titleTypes?.[id];
-        if (entry && Date.now() - entry.at < TYPE_TTL && Date.now() >= entry.at) return entry.type;
+        const age = Date.now() - entry?.at;
+        if (age >= 0 && age < TYPE_TTL) return entry.type;
     }
 
     function rememberTitleType(id, type) {
-        if (!/^(?:.+\.)?imdb\.com$/.test(hostname) || !/^tt\d+$/.test(id) || !['movie', 'tv'].includes(type)) return;
+        if (!matchesDomain('imdb.com') || !/^tt\d+$/.test(id) || !libraryTypes.includes(type)) return;
         const now = Date.now();
         const entries = Object.entries(GM_getValue(TYPE_KEY, {}) || {})
             .filter(([key, row]) => key !== id && row?.at <= now && now - row.at < TYPE_TTL);
@@ -97,8 +99,12 @@
     }
 
     const AMBIGUOUS_BEHAVIOR_KEY = 'imdbRsLoader.ambiguousBehavior.v1';
-    const storedAmbiguousBehavior = GM_getValue(AMBIGUOUS_BEHAVIOR_KEY, 'both');
-    const libraryTypes = ['movie', 'tv'];
+    const ambiguousChoices = ['both', 'radarr', 'sonarr'];
+    function ambiguousBehavior() {
+        const value = GM_getValue(AMBIGUOUS_BEHAVIOR_KEY, 'both');
+        return ambiguousChoices.includes(value) ? value : 'both';
+    }
+
     const libraryStates = new Map();
     let watchingLibrary = false;
     // Tabs still running 5.8.3 can write unversioned cache entries until reloaded.
@@ -131,13 +137,12 @@
         if (connection.request) return connection.request;
         const cacheKey = libraryCacheKey(type);
         const cached = GM_getValue(cacheKey, null);
+        const now = Date.now();
         if (cached?.revision === connection.revision && cached.baseUrl === connection.baseUrl && Array.isArray(cached.rows)
-            && Date.now() - cached.at >= 0 && Date.now() - cached.at < LIBRARY_TTL) {
+            && cached.at <= now && now - cached.at < LIBRARY_TTL) {
             return Promise.resolve({ state: 'ready', rows: cached.rows, at: cached.at });
         }
-        if (Date.now() - (connection.failedAt || 0) < 60_000) {
-            return Promise.resolve({ state: 'unavailable' });
-        }
+        if (connection.failedAt != null && now - connection.failedAt < 60_000) return Promise.resolve({ state: 'unavailable' });
         // Check shared storage even if this tab has not regained focus yet.
         const current = () => libraryStates.get(type) === connection && isCurrent(type, connection);
         const request = new Promise(resolve => {
@@ -147,28 +152,32 @@
             };
             try {
                 const base = serviceUrl(connection.baseUrl);
-                if (!base) { fail(); return; }
+                if (!base) return fail();
                 const url = base + '/api/v3/' + (type === 'tv' ? 'series' : 'movie');
                 GM_xmlhttpRequest({
                     method: 'GET', url, timeout: 30_000, redirect: 'error', anonymous: true,
                     headers: { 'X-Api-Key': connection.apiKey, Accept: 'application/json' },
                     onload(response) {
                         try {
-                            if (!current()) { resolve({ state: 'unavailable' }); return; }
-                            if (response.status !== 200) { fail(); return; }
+                            if (response.status !== 200) return fail();
+                            if (!current()) return resolve({ state: 'unavailable' });
                             const data = JSON.parse(response.responseText);
-                            if (!Array.isArray(data) || data.some(item => !item || !Number.isInteger(item.id) || item.id <= 0)) { fail(); return; }
-                            // Never persist paths, artwork, or API credentials in the library cache.
-                            const rows = data.map(item => ({
-                                id: item.id, imdbId: item.imdbId || '', tmdbId: item.tmdbId || 0,
-                                tvdbId: item.tvdbId || 0, titleSlug: item.titleSlug || '',
-                                monitored: item.monitored === true,
-                                hasFile: type === 'movie' ? item.hasFile === true : (item.statistics?.episodeFileCount || 0) > 0
-                            }));
-                            if (!current()) { resolve({ state: 'unavailable' }); return; }
+                            if (!Array.isArray(data)) return fail();
+                            // Validate and project in one pass. Never cache paths, artwork, or credentials.
+                            const rows = [];
+                            for (const item of data) {
+                                if (!Number.isInteger(item?.id) || item.id <= 0) return fail();
+                                rows.push({
+                                    id: item.id, imdbId: item.imdbId || '', tmdbId: item.tmdbId || 0,
+                                    tvdbId: item.tvdbId || 0, titleSlug: item.titleSlug || '',
+                                    monitored: item.monitored === true,
+                                    hasFile: type === 'movie' ? item.hasFile === true : (item.statistics?.episodeFileCount || 0) > 0
+                                });
+                            }
+                            if (!current()) return resolve({ state: 'unavailable' });
                             const { baseUrl, revision } = connection;
                             GM_setValue(cacheKey, { baseUrl, revision, at: Date.now(), rows });
-                            connection.failedAt = 0;
+                            delete connection.failedAt;
                             resolve({ state: 'ready', rows });
                         } catch { fail(); }
                     },
@@ -182,17 +191,13 @@
     }
 
     globalThis.IMDB_RS_CONFIG = Object.freeze({
-        sonarrBaseUrl, radarrBaseUrl,
-        ambiguousImdbBehavior: ['both', 'radarr', 'sonarr'].includes(storedAmbiguousBehavior)
-            ? storedAmbiguousBehavior
-            : 'both',
-        excludedDomains,
-        getTitleType, rememberTitleType, refreshLibrary,
+        sonarrBaseUrl, radarrBaseUrl, excludedDomains,
+        ambiguousImdbBehavior: ambiguousBehavior(),
+        getTitleType, rememberTitleType, refreshLibrary, readLibrary,
         // Keep credential entry out of third-party sites. The menu remains available everywhere.
         configureLibrary: ['127.0.0.1', 'localhost', '[::1]'].includes(hostname) ? configureLibrary : undefined,
         resetTitleCache() { titleTypes = undefined; },
-        checkForUpdate: () => checkForSharedCoreUpdate({ manual: true }),
-        readLibrary
+        checkForUpdate: () => checkForSharedCoreUpdate(true)
     });
 
     // The raw.githubusercontent.com edge can serve an older branch revision for
@@ -207,8 +212,7 @@
         fallbackSource: 'imdbRsLoader.sharedCore.fallbackSource.v2',
         etag: 'imdbRsLoader.sharedCore.etag.v2',
         lastAttempt: 'imdbRsLoader.sharedCore.lastAttempt.v2',
-        rejectedSignature: 'imdbRsLoader.sharedCore.rejectedSignature.v2',
-        ambiguousBehavior: AMBIGUOUS_BEHAVIOR_KEY
+        rejectedSignature: 'imdbRsLoader.sharedCore.rejectedSignature.v2'
     });
 
     // Remove keys retired by earlier loaders once, without touching the live v2
@@ -222,10 +226,11 @@
         GM_setValue(migrated, true);
     }
 
-    let activeSource = '';
-    let updateInFlight;
+    let activeCore, updateInFlight;
 
-    function coreMetadata(source) {
+    function validatedCore(source) {
+        if (typeof source !== 'string' || source.length < 1_000 || source.length > 500_000) return null;
+        if (source === activeCore?.source) return activeCore;
         const header = source.match(/^\/\/ ==UserScript==\r?\n([\s\S]*?)^\/\/ ==\/UserScript==[ \t]*\r?$/m);
         if (!header || header.index !== 0) return null;
         const fields = {};
@@ -233,25 +238,15 @@
             if (Object.hasOwn(fields, name)) return null;
             fields[name] = value.trim();
         }
-        return fields;
-    }
-
-    function sharedCoreVersion(source) {
-        return coreMetadata(source)?.version || 'unknown version';
-    }
-
-    function isValidSharedCore(source) {
-        if (typeof source !== 'string' || source.length < 1_000 || source.length > 500_000) return false;
-        const fields = coreMetadata(source);
-        if (fields?.name !== 'IMDb to Radarr/Sonarr (Shared Core)' || fields.namespace !== 'shared.imdb.radarr.sonarr') return false;
-        if (!/^\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z.-]+)?$/.test(fields.version)) return false;
-        if (!source.includes('globalThis.IMDB_RS_CONFIG')) return false;
+        if (fields.name !== 'IMDb to Radarr/Sonarr (Shared Core)' || fields.namespace !== 'shared.imdb.radarr.sonarr') return null;
+        if (!/^\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z.-]+)?$/.test(fields.version)) return null;
+        if (!source.includes('globalThis.IMDB_RS_CONFIG')) return null;
 
         try {
             new Function(source);
-            return true;
+            return { source, version: fields.version };
         } catch {
-            return false;
+            return null;
         }
     }
 
@@ -264,19 +259,19 @@
         return `${source.length}:${(hash >>> 0).toString(16).padStart(8, '0')}`;
     }
 
-    function readCachedSource(key, label) {
+    function readCachedCore(key, label) {
         const source = GM_getValue(key, '');
-        if (source === activeSource || isValidSharedCore(source)) return source;
-        if (source && GM_getValue(key, '') === source) {
+        const core = validatedCore(source);
+        if (source && !core && GM_getValue(key, '') === source) {
             GM_deleteValue(key);
             console.warn(`[IMDb to Radarr/Sonarr loader] Discarded an invalid cached ${label}.`);
         }
-        return '';
+        return core;
     }
 
-    // Callers validate source when reading the cache or receiving an update.
-    function executeSharedCore(source) {
-        if (globalThis[INSTANCE_KEY] || activeSource) return source === activeSource;
+    function executeSharedCore(core) {
+        if (globalThis[INSTANCE_KEY] || activeCore) return core.source === activeCore?.source;
+        const { source } = core;
         try {
             eval(`${source}\n//# sourceURL=imdb-radarr-sonarr.user.js`);
             if (!globalThis[INSTANCE_KEY]) throw new Error('The shared core returned without initializing.');
@@ -287,44 +282,34 @@
             console.error('[IMDb to Radarr/Sonarr loader] Could not start the shared script.', error);
             return false;
         }
-        activeSource = source;
+        activeCore = core;
         const rejected = GM_getValue(STORAGE.rejectedSignature, '');
         if (rejected && rejected === sourceSignature(source)) GM_deleteValue(STORAGE.rejectedSignature);
         return true;
     }
 
     function startCachedCore() {
-        if (activeSource || globalThis[INSTANCE_KEY]) return;
-        const primary = readCachedSource(STORAGE.source, 'shared core');
+        if (activeCore || globalThis[INSTANCE_KEY]) return;
+        const primary = readCachedCore(STORAGE.source, 'shared core');
         if (primary && executeSharedCore(primary)) {
             // A different tab may already have staged the next update.
-            if (GM_getValue(STORAGE.fallbackSource, '') && GM_getValue(STORAGE.source, '') === primary) {
+            if (GM_getValue(STORAGE.fallbackSource, '') && GM_getValue(STORAGE.source, '') === primary.source) {
                 GM_deleteValue(STORAGE.fallbackSource);
             }
             return;
         }
-        if (GM_getValue(STORAGE.source, '') !== primary) return;
+        if (GM_getValue(STORAGE.source, '') !== (primary?.source || '')) return;
         if (primary) GM_deleteValue(STORAGE.source);
         GM_deleteValue(STORAGE.etag);
-        const fallback = readCachedSource(STORAGE.fallbackSource, 'fallback core');
-        if (fallback && fallback !== primary && executeSharedCore(fallback)) {
-            if (GM_getValue(STORAGE.source, '') || GM_getValue(STORAGE.fallbackSource, '') !== fallback) return;
-            GM_setValue(STORAGE.source, fallback);
+        const fallback = readCachedCore(STORAGE.fallbackSource, 'fallback core');
+        if (fallback && fallback.source !== primary?.source && executeSharedCore(fallback)) {
+            if (GM_getValue(STORAGE.source, '') || GM_getValue(STORAGE.fallbackSource, '') !== fallback.source) return;
+            GM_setValue(STORAGE.source, fallback.source);
             GM_deleteValue(STORAGE.fallbackSource);
-            console.warn(`[IMDb to Radarr/Sonarr loader] Restored shared core ${sharedCoreVersion(fallback)}.`);
-        } else if (fallback && GM_getValue(STORAGE.fallbackSource, '') === fallback) {
+            console.warn(`[IMDb to Radarr/Sonarr loader] Restored shared core ${fallback.version}.`);
+        } else if (fallback && GM_getValue(STORAGE.fallbackSource, '') === fallback.source) {
             GM_deleteValue(STORAGE.fallbackSource);
         }
-    }
-
-    function responseHeader(response, headerName) {
-        const target = headerName.toLowerCase();
-        for (const line of String(response.responseHeaders || '').split(/\r?\n/)) {
-            const separator = line.indexOf(':');
-            if (separator < 0 || line.slice(0, separator).trim().toLowerCase() !== target) continue;
-            return line.slice(separator + 1).trim();
-        }
-        return '';
     }
 
     function notifyManual(message) {
@@ -335,13 +320,13 @@
         // No fallback means the cached core already started. Consult storage
         // at commit time, since another tab can confirm it during the request.
         const pending = GM_getValue(STORAGE.fallbackSource, '');
-        const working = pending || primary || activeSource;
+        const working = primary || activeCore?.source;
         if (!pending && working && working !== nextSource) GM_setValue(STORAGE.fallbackSource, working);
         GM_setValue(STORAGE.source, nextSource);
         if (pending === nextSource) GM_deleteValue(STORAGE.fallbackSource);
     }
 
-    function checkForSharedCoreUpdate({ manual = false } = {}) {
+    function checkForSharedCoreUpdate(manual = false) {
         if (updateInFlight) {
             if (manual) notifyManual('An update check is already running.');
             return;
@@ -350,8 +335,9 @@
         const attempt = Math.max(Date.now(), (Number(GM_getValue(STORAGE.lastAttempt, 0)) || 0) + 1);
         GM_setValue(STORAGE.lastAttempt, attempt);
 
-        if (!activeSource && GM_getValue(STORAGE.source, '')) startCachedCore();
-        const primary = readCachedSource(STORAGE.source, 'shared core');
+        if (!activeCore && GM_getValue(STORAGE.source, '')) startCachedCore();
+        const cached = readCachedCore(STORAGE.source, 'shared core');
+        const primary = cached?.source || '';
         const etag = !manual && primary ? GM_getValue(STORAGE.etag, '') : '';
         const headers = {
             Accept: 'application/vnd.github.raw+json',
@@ -370,8 +356,8 @@
         }
 
         function fail(message, error) {
-            if (!activeSource && GM_getValue(STORAGE.source, '')) startCachedCore();
-            const suffix = activeSource ? ' The cached core remains active.' : '';
+            if (!activeCore && GM_getValue(STORAGE.source, '')) startCachedCore();
+            const suffix = activeCore ? ' The cached core remains active.' : '';
             console.warn(`[IMDb to Radarr/Sonarr loader] ${message}${suffix}`, error || '');
             if (manual) notifyManual(`${message}${suffix}`);
         }
@@ -388,45 +374,34 @@
                 // two cold starts, let the first successful response fill the empty cache.
                 if (GM_getValue(STORAGE.source, '') !== primary ||
                     (primary && GM_getValue(STORAGE.lastAttempt, 0) !== attempt)) {
-                    if (!activeSource) startCachedCore();
+                    startCachedCore();
                     if (manual) notifyManual('Another tab changed the shared core or started a newer check. Check shared-core status.');
                     return;
                 }
 
                 if (response.status === 304 && primary) {
-                    if (!activeSource) executeSharedCore(primary);
-                    if (manual) notifyManual(`The shared core is current (${sharedCoreVersion(primary)}).`);
+                    if (!activeCore) executeSharedCore(cached);
+                    if (manual) notifyManual(`The shared core is current (${cached.version}).`);
                     return;
                 }
-                if (response.status !== 200) {
-                    fail(`GitHub returned HTTP ${response.status}.`);
-                    return;
-                }
+                if (response.status !== 200) return fail(`GitHub returned HTTP ${response.status}.`);
 
-                const nextSource = response.responseText;
-                if (!nextSource || (nextSource !== primary && !isValidSharedCore(nextSource))) {
-                    fail('GitHub returned an invalid shared core; it was not saved.');
-                    return;
-                }
+                const changed = response.responseText !== primary;
+                const next = changed ? validatedCore(response.responseText) : cached;
+                if (!next) return fail('GitHub returned an invalid shared core; it was not saved.');
 
-                const version = sharedCoreVersion(nextSource);
+                const { source: nextSource, version } = next;
                 const rejected = GM_getValue(STORAGE.rejectedSignature, '');
                 if (rejected && sourceSignature(nextSource) === rejected) {
-                    fail(`Shared core ${version} failed to start previously and was not saved again.`);
-                    return;
+                    return fail(`Shared core ${version} failed to start previously and was not saved again.`);
                 }
 
-                const changed = nextSource !== primary;
-                let executedNow = false;
-                if (!activeSource && !primary) {
-                    if (!executeSharedCore(nextSource)) {
-                        fail(`Shared core ${version} could not start and was not saved.`);
-                        return;
-                    }
-                    executedNow = true;
+                const executedNow = !activeCore && !primary;
+                if (executedNow && !executeSharedCore(next)) {
+                    return fail(`Shared core ${version} could not start and was not saved.`);
                 }
                 if (changed) saveUpdate(primary, nextSource);
-                const nextEtag = responseHeader(response, 'etag');
+                const nextEtag = String(response.responseHeaders || '').match(/^[ \t]*etag[ \t]*:([^\r\n]*)/im)?.[1].trim();
                 if (nextEtag) GM_setValue(STORAGE.etag, nextEtag);
                 else GM_deleteValue(STORAGE.etag);
 
@@ -459,28 +434,24 @@
         }
     }
 
-    GM_registerMenuCommand('Check for shared-core updates now', () => {
-        checkForSharedCoreUpdate({ manual: true });
-    });
+    GM_registerMenuCommand('Check for shared-core updates now', globalThis.IMDB_RS_CONFIG.checkForUpdate);
 
     GM_registerMenuCommand('Show shared-core status', () => {
-        const primary = readCachedSource(STORAGE.source, 'shared core');
-        const fallback = readCachedSource(STORAGE.fallbackSource, 'fallback core');
+        const primary = readCachedCore(STORAGE.source, 'shared core');
+        const fallback = readCachedCore(STORAGE.fallbackSource, 'fallback core');
         const lastAttempt = Number(GM_getValue(STORAGE.lastAttempt, 0)) || 0;
         notifyManual([
-            `Active: ${globalThis[INSTANCE_KEY]?.version || (activeSource ? sharedCoreVersion(activeSource) : 'none')}`,
-            `Cached: ${primary ? sharedCoreVersion(primary) : 'none'}`,
-            `Rollback: ${fallback ? sharedCoreVersion(fallback) : 'none'}`,
-            `Ambiguous IMDb: ${GM_getValue(STORAGE.ambiguousBehavior, globalThis.IMDB_RS_CONFIG.ambiguousImdbBehavior)}`,
+            `Active: ${globalThis[INSTANCE_KEY]?.version || activeCore?.version || 'none'}`,
+            `Cached: ${primary?.version || 'none'}`,
+            `Rollback: ${fallback?.version || 'none'}`,
+            `Ambiguous IMDb: ${ambiguousBehavior()}`,
             `Last update check: ${lastAttempt ? new Date(lastAttempt).toLocaleString() : 'never'}`
         ].join('\n'));
     });
 
     GM_registerMenuCommand('Cycle ambiguous IMDb action', () => {
-        const values = ['both', 'radarr', 'sonarr'];
-        const current = GM_getValue(STORAGE.ambiguousBehavior, globalThis.IMDB_RS_CONFIG.ambiguousImdbBehavior);
-        const next = values[(values.indexOf(current) + 1) % values.length];
-        GM_setValue(STORAGE.ambiguousBehavior, next);
+        const next = ambiguousChoices[(ambiguousChoices.indexOf(ambiguousBehavior()) + 1) % ambiguousChoices.length];
+        GM_setValue(AMBIGUOUS_BEHAVIOR_KEY, next);
         notifyManual(`Ambiguous IMDb results will use ${next}. Reload the page to apply it.`);
     });
 
@@ -494,6 +465,7 @@
         }
         if (changed) globalThis[INSTANCE_KEY]?.refreshLibraryStatus?.();
     }
+
     // Install listeners only on pages that actually check a library.
     function watchLibrary() {
         watchingLibrary = true;
@@ -543,13 +515,13 @@
             if (input === null) return;
             const url = input.trim().replace(/\/$/, '');
             if (url && !serviceUrl(url)) {
-                notifyManual('Use an HTTP(S) base URL without credentials, query, or fragment.'); return;
+                return notifyManual('Use an HTTP(S) base URL without credentials, query, or fragment.');
             }
             const keep = url === current.baseUrl && current.apiKey;
             const key = url ? window.prompt(`${name} API key${keep ? ' (blank keeps current key)' : ''}:`, '') : '';
             if (key === null) return;
             const apiKey = key.trim() || keep || '';
-            if (url && !apiKey) { notifyManual(`Enter a key for the new ${name} address. Nothing saved.`); return; }
+            if (url && !apiKey) return notifyManual(`Enter a key for the new ${name} address. Nothing saved.`);
             if (url === current.baseUrl && apiKey === current.apiKey) continue;
             changed.push(type);
             settings[`imdbRs.library.${type}.url`] = url;
