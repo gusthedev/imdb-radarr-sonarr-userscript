@@ -10,6 +10,7 @@ const running = version(loader);
 const published = running.replace(/\d+$/, patch => String(Number(patch) + 3));
 const releaseUrl = 'https://api.github.com/repos/gusthedev/imdb-radarr-sonarr-userscript/contents/loader-version.txt?ref=main';
 const profileKey = 'imdbRsLoader.profile.v1';
+const installedKey = 'imdbRsLoader.installed.v1';
 const hour = 60 * 60_000;
 
 function installation(t) {
@@ -32,7 +33,8 @@ function installation(t) {
         w.Date.now = () => Date.now();
         w.setTimeout = setTimeout;
         w.clearTimeout = clearTimeout;
-        w.GM_info = { script: { version: scriptVersion, lastModified: stamp } };
+        w.GM_info = { script: { version: scriptVersion } };
+        if (stamp !== null) w.GM_info.script.lastModified = stamp;
         w.GM_getValue = (key, fallback) => storage.has(key) ? storage.get(key) : fallback;
         function changed(key, previous, value) {
             for (const listener of listeners) {
@@ -171,6 +173,61 @@ test('a newer local installation prompts reload and a later downgrade clears tha
     await advance(oldTab);
     assert.doesNotMatch(oldTab.text(), /Reload this tab/, 'stale metadata must not undo the downgrade');
     assert.equal(requests.length, 1);
+});
+
+for (const [installedStamp, staleStamp] of [[null, null], [200, null], [null, 100], [200, 200]]) {
+    test(`a stale startup cannot erase an installation (timestamps ${installedStamp}, ${staleStamp})`, async t => {
+        const { tab, storage, advance, requests } = installation(t);
+        const old = tab();
+        old.open();
+        await advance(old);
+        respond(requests[0]);
+        await old.settle();
+        tab(published, installedStamp);
+        await old.settle();
+        assert.ok(old.text().includes('Loader ' + published + ' installed'));
+        const saved = storage.get(installedKey);
+        tab(running, staleStamp);
+        old.wake();
+        await old.settle();
+        assert.equal(storage.get(installedKey), saved);
+        assert.match(old.text(), /Reload this tab/);
+        assert.doesNotMatch(old.text(), /available/);
+        assert.equal(requests.length, 1);
+    });
+}
+
+test('an undated live version cannot mask a newer installation during a manual check', async t => {
+    const { tab, advance, requests } = installation(t);
+    const old = tab('5.8.0', null);
+    old.open();
+    await advance(old);
+    respond(requests[0]);
+    await old.settle();
+    old.w.GM_info.script = { version: running };
+    old.wake();
+    assert.ok(old.text().includes('Loader ' + running + ' installed'));
+    tab(published, 200);
+    old.manual();
+    await advance(old);
+    requests[1].onerror();
+    await old.settle();
+    assert.match(old.text(), /Loader check failed/);
+    assert.ok(old.text().includes('Loader ' + published + ' installed'));
+});
+
+test('the same version can gain a timestamp and then accept a proven downgrade', async t => {
+    const { tab, storage } = installation(t);
+    const old = tab();
+    tab(published, null);
+    assert.equal(storage.get(installedKey).version, published);
+    tab(published, 200);
+    tab(published, null);
+    assert.equal(storage.get(installedKey).lastModified, 200);
+    tab(running, 300);
+    old.open();
+    assert.equal(storage.get(installedKey).version, running);
+    assert.doesNotMatch(old.text(), /Reload this tab/);
 });
 
 test('offline or invalid responses retain cached versions and never execute the response', async t => {
