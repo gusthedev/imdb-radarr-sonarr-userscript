@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Smart + Global)
 // @namespace    http://tampermonkey.net/
-// @version      5.8.7
+// @version      5.8.8
 // @updateURL    https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @description  Loads the shared IMDb/TMDB/TVDB-to-Radarr/Sonarr script with private local configuration.
@@ -440,7 +440,7 @@
     }
 
     // Only local Tampermonkey metadata can establish which loader was installed.
-    const LOADER_VERSION = '5.8.7';
+    const LOADER_VERSION = '5.8.8';
     const stable = value => typeof value === 'string' && value.length <= 47
         && /^(?:0|[1-9]\d{0,14})(?:\.(?:0|[1-9]\d{0,14})){2}$/.test(value);
     function release(info) {
@@ -456,21 +456,28 @@
         return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
     }
 
+    function newerInstallation(candidate, saved) {
+        if (!saved) return true;
+        // Only two distinct timestamps can establish that a downgrade happened later.
+        if (candidate.lastModified && saved.lastModified && candidate.lastModified !== saved.lastModified) {
+            return candidate.lastModified > saved.lastModified;
+        }
+        return candidate.version === saved.version
+            ? candidate.lastModified > saved.lastModified
+            : compare(candidate.version, saved.version) > 0;
+    }
+
     function installedLoader() {
         const latest = release(GM_getValue(STORAGE.installed)) || running;
         const live = release(scriptInfo());
         // Some managers update GM_info in place. Others only expose new installs in fresh tabs.
-        if (live && live.version !== running.version && (!live.lastModified || live.lastModified >= latest.lastModified)) return live;
+        if (live && live.version !== running.version && newerInstallation(live, latest)) return live;
         return latest;
     }
     try {
         // Record on startup only. Resuming an old tab must never undo a later installation.
         const saved = release(GM_getValue(STORAGE.installed));
-        const dated = saved?.lastModified && running.lastModified;
-        const changed = dated ? running.lastModified > saved.lastModified ||
-            (running.lastModified === saved.lastModified && compare(running.version, saved.version) > 0)
-            : running.version !== saved?.version || running.lastModified > saved.lastModified;
-        if (changed) GM_setValue(STORAGE.installed, running);
+        if (newerInstallation(running, saved)) GM_setValue(STORAGE.installed, running);
     } catch { /* Optional version sharing must not block cached startup. */ }
 
     function pageAllowed() {

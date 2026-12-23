@@ -16,7 +16,7 @@ The loader and shared core are public. Each browser keeps its service addresses,
 
 For a local copy that uses the same name and namespace, confirm that Tampermonkey offers an update. Existing library URLs are used once as defaults if both are present. If your add-screen URLs differ, set them in **Configure Radarr and Sonarr**. Move custom metadata exclusions into **User excludes** and API permissions into **User domain whitelist** before switching. Older example copies with a different identity have separate storage.
 
-Loader 5.8.7 normally stores one shared core and starts it immediately. When an update is pending, the loader temporarily keeps the last working version, even if several downloads arrive before reload. The next page load tries the update and removes the spare on successful startup. If startup fails, the previous core can still start offline. After that first successful start, a later failure requires a fresh download.
+Loader 5.8.8 normally stores one shared core and starts it immediately. When an update is pending, the loader temporarily keeps the last working version, even if several downloads arrive before reload. The next page load tries the update and removes the spare on successful startup. If startup fails, the previous core can still start offline. After that first successful start, a later failure requires a fresh download.
 
 Background core checks use conditional requests at most once an hour while the core is running. Tampermonkey menu commands can bypass caches for an update check, show the active, cached and temporary rollback versions, and choose how ambiguous IMDb links behave. This makes the GitHub repository a trusted code source, so review repository changes and protect the GitHub account with strong authentication.
 
@@ -25,7 +25,7 @@ Background core checks use conditional requests at most once an hour while the c
 Open **IMDb settings** in Tampermonkey or **… → Settings** on a title. The dialog shows the loader running in this tab and its active core. Opening Settings checks the public `loader-version.txt` at most once an hour per installation, shared across tabs. **Check loader now** bypasses the interval. **Check core now** uses the separate shared-core updater.
 
 - **Available** means GitHub has a newer loader. Use Tampermonkey’s native update command to install it.
-- **Installed** means Tampermonkey reported a newer local version in this profile. Reload the old tab to use it.
+- **Installed** means Tampermonkey reported a newer local version in this profile. Reload the old tab to use it. If installation dates are missing or tied, Settings keeps the higher local version. A downgrade needs a later date on the lower version to clear the notice.
 - If a check fails, Settings keeps the last known release. The loader check sends an anonymous request for the version only. It sends no page or library data and never runs the response, installs a script, reloads a tab or polls in the background.
 
 ## Using the controls
