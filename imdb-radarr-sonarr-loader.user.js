@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Smart + Global)
 // @namespace    http://tampermonkey.net/
-// @version      5.8.8
+// @version      5.8.9
 // @updateURL    https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @description  Loads the shared IMDb/TMDB/TVDB-to-Radarr/Sonarr script with private local configuration.
@@ -440,7 +440,7 @@
     }
 
     // Only local Tampermonkey metadata can establish which loader was installed.
-    const LOADER_VERSION = '5.8.8';
+    const LOADER_VERSION = '5.8.9';
     const stable = value => typeof value === 'string' && value.length <= 47
         && /^(?:0|[1-9]\d{0,14})(?:\.(?:0|[1-9]\d{0,14})){2}$/.test(value);
     function release(info) {
@@ -530,8 +530,9 @@
         window.clearTimeout(settings.expiry);
         button.disabled = false;
         try {
-            const installed = installedLoader().version;
-            notice.textContent = compare(installed, running.version) > 0 ? `Loader ${installed} installed. Reload this tab to use it.` : '';
+            const installed = installedLoader();
+            notice.textContent = installed.version !== running.version && newerInstallation(installed, running)
+                ? `Loader ${installed.version} installed. Reload this tab to use it.` : '';
             const check = GM_getValue(STORAGE.published);
             const version = release(check)?.version;
             checked.textContent = check?.lastAttempt ? 'Last loader check ' + new Date(check.lastAttempt).toLocaleTimeString() : '';
@@ -542,7 +543,7 @@
                 settings.expiry = window.setTimeout(refreshSettings, check.until - Date.now() + 5);
             } else if (check?.failed || check?.owner) {
                 status.textContent = 'Loader check failed.' + (version ? ` Last known release ${version}.` : '');
-            } else if (version && compare(version, installed) > 0 && compare(version, running.version) > 0) {
+            } else if (version && compare(version, installed.version) > 0 && compare(version, running.version) > 0) {
                 status.textContent = `Loader ${version} available. Use Tampermonkey to update.`;
             } else {
                 status.textContent = version ? `Published loader ${version}` : 'No loader check yet.';
