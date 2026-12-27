@@ -149,7 +149,7 @@ test('open checks share the hourly limit across tabs and manual checks bypass it
     assert.equal(requests.length, 3);
 });
 
-test('a newer local installation prompts reload and a later downgrade clears that notice', async t => {
+test('a verified downgrade moves the reload notice to the tab still running the higher version', async t => {
     const { tab, advance, requests } = installation(t);
     const oldTab = tab();
     oldTab.open();
@@ -168,11 +168,55 @@ test('a newer local installation prompts reload and a later downgrade clears tha
     await advance(oldTab);
     assert.ok(oldTab.text().includes('Loader ' + published + ' available'));
     assert.doesNotMatch(oldTab.text(), /Reload this tab/);
+    assert.doesNotMatch(downgraded.text(), /Reload this tab/);
+    assert.ok(updated.text().includes('Loader ' + published + ' · Active core'));
+    assert.ok(updated.text().includes('Loader ' + running + ' installed. Reload this tab'));
     updated.wake();
     oldTab.wake();
     await advance(oldTab);
     assert.doesNotMatch(oldTab.text(), /Reload this tab/, 'stale metadata must not undo the downgrade');
+    assert.match(updated.text(), /Reload this tab/);
+    tab(published, 400);
+    await updated.settle();
+    assert.doesNotMatch(updated.text(), /Reload this tab/, 'restoring the running version clears the notice');
     assert.equal(requests.length, 1);
+});
+
+test('live metadata can confirm a downgrade independent of the public release and network', async t => {
+    const { tab, advance, requests } = installation(t);
+    const higher = tab(published, 200);
+    higher.open();
+    await advance(higher);
+    respond(requests[0], running);
+    await higher.settle();
+    assert.doesNotMatch(higher.text(), /Reload this tab/, 'an older public release proves nothing locally');
+    for (const lastModified of [undefined, 0, 100, 200]) {
+        higher.w.GM_info.script = { version: running, lastModified };
+        higher.wake();
+        assert.doesNotMatch(higher.text(), /Reload this tab/);
+    }
+    higher.w.GM_info.script = { version: running, lastModified: 300 };
+    higher.wake();
+    assert.ok(higher.text().includes('Loader ' + running + ' installed. Reload this tab'));
+    higher.manual();
+    await advance(higher);
+    requests[1].onerror();
+    await higher.settle();
+    assert.match(higher.text(), /Loader check failed/);
+    assert.match(higher.text(), /Reload this tab/);
+});
+
+test('a lower saved version needs a later timestamp than the running tab to prompt reload', async t => {
+    const { tab, storage } = installation(t);
+    const dated = tab(published, 200);
+    const undated = tab(published, null);
+    for (const lastModified of [undefined, -1, 100, 200, 300]) {
+        storage.set(installedKey, { version: running, lastModified });
+        dated.open();
+        undated.open();
+        assert.equal(dated.text().includes('Reload this tab'), lastModified === 300);
+        assert.doesNotMatch(undated.text(), /Reload this tab/);
+    }
 });
 
 for (const [installedStamp, staleStamp] of [[null, null], [200, null], [null, 100], [200, 200]]) {
