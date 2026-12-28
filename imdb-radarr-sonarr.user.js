@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Shared Core)
 // @namespace    shared.imdb.radarr.sonarr
-// @version      5.8.9
+// @version      5.8.10
 // @description  Adds Radarr and Sonarr controls for canonical IMDb, TMDB, and TVDB titles using loader-provided endpoints.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -18,7 +18,7 @@
 (function () {
     'use strict';
 
-    const CORE_VERSION = '5.8.9';
+    const CORE_VERSION = '5.8.10';
     const INSTANCE_KEY = Symbol.for('shared.imdb.radarr.sonarr.instance');
     if (globalThis[INSTANCE_KEY]) return;
 
@@ -199,9 +199,9 @@
         return { source, id, type, term, libraryKey: term };
     }
 
-    function extractMediaReference(link) {
+    function extractMediaReference(link, href = link.href ?? link) {
         try {
-            const url = new URL(link.href ?? link, location.href);
+            const url = new URL(href, location.href);
             const hostname = url.hostname;
 
             if (/(^|\.)imdb\.com$/i.test(hostname)) {
@@ -223,7 +223,12 @@
                 const type = path?.[1].toLowerCase() === 'movies' ? 'movie' : 'tv';
                 if (type === 'tv') {
                     const params = Object.create(null);
-                    for (const [name, value] of url.searchParams) params[name.toLowerCase()] ??= value;
+                    for (const [name, value] of url.searchParams) {
+                        const key = name.toLowerCase();
+                        if (key === 'tab' || ((key === 'id' || key === 'seriesid') && /^\d+$/.test(value))) {
+                            params[key] ??= value;
+                        }
+                    }
                     if (!path && params.tab?.toLowerCase() !== 'series') return null;
                     const id = [params.id, params.seriesid, link.dataset?.tvdbId, link.dataset?.seriesId, slug]
                         .find(value => /^\d+$/.test(value));
@@ -287,11 +292,12 @@
         let reference = extractMediaReference(location);
         if (reference?.source === 'imdb') {
             const records = imdbMetadata(reference.id);
-            const child = records.find(record => record.child);
-            if (child) {
-                // An episode's IMDb ID cannot identify the whole series in Sonarr.
-                reference = child.series && child.series !== reference.id
-                    ? { ...exactReference('imdb', child.series, 'tv'), parent: true }
+            if (records.some(record => record.child)) {
+                // Duplicate episode records may omit the parent or disagree about it.
+                const parents = new Set(records.map(record => record.series).filter(id => id && id !== reference.id));
+                const [series] = parents;
+                reference = parents.size === 1
+                    ? { ...exactReference('imdb', series, 'tv'), parent: true }
                     : null;
             } else if (!records.length) {
                 reference.hint = titleType(document.title);
@@ -309,17 +315,21 @@
 
     function findResultContainer(link) {
         if (isGoogle) {
+            // Citations may have no heading yet. Never borrow one from a
+            // different search result and end up watching the entire page.
+            if (location.pathname === '/search') return link.parentElement;
             let node = link.parentElement;
             for (let depth = 0; node && depth < 10; depth++, node = node.parentElement) {
                 if (node.querySelector('h3, [role="heading"]')) return node;
             }
             return null;
         }
-        if (isDuckDuckGo) return link.closest('[data-testid="result"], article, .result');
-        if (isReddit) {
-            return link.closest('shreddit-post, article, div[data-testid="post-container"], div[data-click-id="text"]');
-        }
-        return link.closest('article, li, [role="article"], [role="listitem"]') || link.parentElement;
+        let card;
+        if (isDuckDuckGo) card = link.closest('[data-testid="result"], article, .result');
+        else if (isReddit) card = link.closest('shreddit-post, article, div[data-testid="post-container"], div[data-click-id="text"]');
+        else card = link.closest('article, li, [role="article"], [role="listitem"]') || link.parentElement;
+        // The button is a sibling of the link, even when the link itself is the card.
+        return card === link ? link.parentElement : card;
     }
 
     function titleType(text) {
@@ -332,15 +342,23 @@
         const heading = link.querySelector(HEADING);
         const local = titleType(textWithoutControls(heading))
             || titleType(link.getAttribute('aria-label')) || titleType(link.title)
-            || (heading && link.firstChild === heading && !heading.nextSibling ? null : titleType(textWithoutControls(link)));
+            || (heading ? null : titleType(textWithoutControls(link)));
         if (local) return local;
         // Only consider labels attached to this title, never a plot synopsis or another title.
+        if (heading && (link.firstChild !== heading || heading.nextSibling)) {
+            const label = attachedLabel(link, heading);
+            if (label) return label;
+        }
         if (!container) return null;
         const schema = link.getAttribute('itemtype') || container.getAttribute('itemtype') || '';
         const kind = schema.match(/^https?:\/\/schema\.org\/(Movie|TVSeries|TVMiniSeries)\/?$/i)?.[1];
         if (kind) return kind.toLowerCase() === 'movie' ? 'movie' : 'tv';
+        return attachedLabel(container, link);
+    }
+
+    function attachedLabel(container, title) {
         for (const node of container.childNodes) {
-            if (node === link || node.contains(link) || node.matches?.(CONTROL_SELECTOR)) continue;
+            if (node === title || node.contains(title) || node.matches?.(CONTROL_SELECTOR)) continue;
             const label = node.textContent?.trim();
             if (!label || label.length > 48) continue;
             if (/^(?:\d{1,3}\s+)?(?:seasons?|episodes?)(?:\s+\d{1,3})?$/i.test(label)) return 'tv';
@@ -603,7 +621,11 @@
     }
 
     function servicesToCheck(group) {
-        return details?.group === group && !group.reference.type ? services : group.check;
+        if (group.reference.type || group.check.length === services.length) return group.check;
+        // A match from another result can override a single-service label.
+        // Keep checking that match even after the other result disappears.
+        const other = group.check[0] === 'movie' ? 'tv' : 'movie';
+        return details?.group === group || match(group.reference, other) ? services : group.check;
     }
 
     function* liveControls() {
@@ -629,7 +651,8 @@
             if (libraryInFlight.has(type)) continue;
             const snapshot = librarySnapshots.get(type);
             const ttl = snapshot?.state === 'ready' ? 5 * 60_000 : 60_000;
-            if (snapshot && Date.now() - snapshot.at < ttl) continue;
+            const age = Date.now() - snapshot?.at;
+            if (age >= 0 && age < ttl) continue;
             const generation = libraryGeneration;
             const request = Promise.resolve().then(() => {
                 if (generation === libraryGeneration) return loaderConfig.readLibrary(type);
@@ -958,8 +981,11 @@
             const movie = /\b(?:movies?|films?)\b/i.test(text);
             const tv = /\b(?:episodes?|seasons?|tv series|tv show)\b/i.test(text);
             if (movie === tv) continue;
-            const name = normalizeComparableTitle(heading.split(/\s*[:|–—(]|\s+-\s+/)[0].replace(/^watch\s+/i, ''));
-            const year = heading.match(/\b(?:19|20)\d{2}\b/)?.[0];
+            // A colon can introduce a subtitle, as in Alien: Earth.
+            const title = heading.split(/\s*[|–—(]|\s+-\s+/)[0]
+                .replace(/:\s*(?:(?:movie|film|tv series|tv show)(?: reviews?)?|(?:season|episode)s?(?: \d+)?)\s*$/i, '');
+            const name = normalizeComparableTitle(title.replace(/^watch\s+/i, ''));
+            const year = heading.slice(title.length).match(/\b(?:19|20)\d{2}\b/)?.[0];
             hints.push({ name, year, type: movie ? 'movie' : 'tv', host: link.hostname.replace(/^www\./, '') });
         }
         googleHints = hints;
@@ -970,18 +996,20 @@
         const intent = searchIntent();
         if (!intent?.general) return null;
         const { name, year } = group.searchTitle;
-        const labels = new Set(), votes = { movie: new Set(), tv: new Set() };
+        const labels = new Set(), years = new Set(), votes = { movie: new Set(), tv: new Set() };
         for (const hint of resultHints()) {
             if (hint.id) {
                 if (hint.id === group.reference.id) labels.add(hint.type);
                 continue;
             }
             if (hint.name !== name || (year && hint.year && hint.year !== year)) continue;
-            if (hint.host) votes[hint.type].add(hint.host);
-            else labels.add(hint.type);
+            if (hint.host) {
+                votes[hint.type].add(hint.host);
+                if (hint.year) years.add(hint.year);
+            } else labels.add(hint.type);
         }
         if (labels.size === 1) return { type: [...labels][0], reason: 'Matching title or IMDb label on Google' };
-        if (labels.size > 1 || (votes.movie.size && votes.tv.size)) return null;
+        if (labels.size > 1 || years.size > 1 || (votes.movie.size && votes.tv.size)) return null;
         for (const type of services) {
             if (votes[type].size >= 2) return { type, reason: 'Multiple results agree on the title type' };
         }
@@ -1071,11 +1099,19 @@
             const ref = c.group.reference;
             const identity = c.year && c.types.length === 1
                 ? JSON.stringify([c.name, c.year, c.types[0]]) : referenceKey(ref);
-            const previous = releases.get(identity);
-            if (!previous || (c.item && !previous.item)) releases.set(identity, c);
-            else if (previous.group.reference.source === ref.source) releases.set(referenceKey(ref), c);
+            if (!releases.has(identity)) releases.set(identity, []);
+            releases.get(identity).push(c);
         }
-        const choices = new Map([...releases.values()].map(c => [referenceKey(c.group.reference), c]));
+        const choices = new Map();
+        for (const matches of releases.values()) {
+            // Two IDs from the same provider make a cross-provider match ambiguous.
+            if (matches.length > 1 && new Set(matches.map(c => c.group.reference.source)).size === matches.length) {
+                const best = matches.find(c => c.item) || matches[0];
+                choices.set(referenceKey(best.group.reference), best);
+            } else {
+                for (const c of matches) choices.set(referenceKey(c.group.reference), c);
+            }
+        }
         shortcut ??= createShortcut(intent.query);
         const { picker, title, root } = shortcut;
         // Keep an explicit choice when the same TVDB link gains or changes its ID.
@@ -1089,7 +1125,12 @@
         }
         const current = choices.get(shortcut.selected) || choices.values().next().value;
         const { group } = current;
-        const options = [...choices].map(([key, c]) => [key, c.title]);
+        const titles = new Map();
+        for (const { title } of choices.values()) titles.set(title, (titles.get(title) || 0) + 1);
+        const options = [...choices].map(([key, c]) => {
+            const { source, id } = c.group.reference;
+            return [key, titles.get(c.title) > 1 ? `${c.title} · ${providerNames[source]} ${id}` : c.title];
+        });
         const signature = JSON.stringify(options);
         if (signature !== shortcut.signature) {
             shortcut.signature = signature;
@@ -1118,10 +1159,11 @@
         return container.matches?.(LINK_SELECTOR) ? [container, ...links] : links;
     }
 
-    function reconcileContainer(container, peerRefs, googleOwners) {
+    function reconcileContainer(container, links, peerRefs, googleOwners) {
         if (!container.isConnected) return;
         knownContainers.add(container);
-        const links = linksInContainer(container);
+        // A partial mutation may cover just one link from a multi-title card.
+        links ??= [...linksInContainer(container)].filter(link => findResultContainer(link) === container);
         const groups = new Map();
         for (const link of links) {
             const reference = peerRefs?.has(link) ? peerRefs.get(link) : extractMediaReference(link);
@@ -1191,7 +1233,7 @@
             refreshLibraryStatus();
             return;
         }
-        const containers = new Set();
+        const containers = new Map();
         const rebuild = usePeers && peerIndexDirty;
         // Reuse parsed provider links only within this batch. Later mutations
         // may change titles or IDs without replacing the anchor.
@@ -1202,12 +1244,18 @@
         }
         for (const root of roots) {
             const known = knownContainer(root);
-            if (known) containers.add(known);
+            if (known) containers.set(known, null);
         }
         for (const root of rebuild ? [document] : roots) {
             for (const link of linksInContainer(root)) {
                 const container = findResultContainer(link);
-                if (container) containers.add(container);
+                if (container) {
+                    // Reuse the full scan and give each link to its nearest card only.
+                    if (root.contains(container)) {
+                        if (!containers.get(container)) containers.set(container, []);
+                        containers.get(container).push(link);
+                    } else containers.set(container, null);
+                }
                 if (!rebuild || !link.matches(PEERS)) continue;
                 const reference = extractMediaReference(link);
                 peerRefs.set(link, reference);
@@ -1221,7 +1269,7 @@
         if (isGoogle && googleHints === null && controls.size) {
             for (const group of controls.values()) {
                 if (!group.needsHint || !group.root.isConnected) continue;
-                if (group.container) containers.add(group.container);
+                if (group.container && !containers.has(group.container)) containers.set(group.container, null);
             }
         }
         if (!containers.size && controls.size === (shortcut ? 1 : 0)) {
@@ -1229,16 +1277,20 @@
             return;
         }
         const googleOwners = isGoogle ? new Map() : null;
-        if (googleOwners) {
-            for (const [wrapper, { owner, pageLevel }] of controls) {
+        // A full scan can swallow the queued root of a card that lost its last link.
+        const fullScan = rebuild || roots.includes(document);
+        if (googleOwners || fullScan) {
+            const googleSearch = isGoogle && location.pathname === '/search';
+            for (const [wrapper, { owner, container, pageLevel }] of controls) {
                 if (pageLevel || !wrapper.isConnected) continue;
-                if (!owner?.isConnected || !owner.matches(LINK_SELECTOR)) wrapper.remove();
-                else googleOwners.set(wrapper.dataset.mediaKey, wrapper);
+                if ((fullScan && !containers.has(container)) || !owner.matches(LINK_SELECTOR)
+                    || (googleSearch ? owner.parentElement !== container : !container.contains(owner))) wrapper.remove();
+                else googleOwners?.set(wrapper.dataset.mediaKey, wrapper);
             }
         }
         if (isGoogle) flipCache = new WeakMap();
         try {
-            for (const container of containers) reconcileContainer(container, peerRefs, googleOwners);
+            for (const [container, links] of containers) reconcileContainer(container, links, peerRefs, googleOwners);
         } finally {
             flipCache = null;
         }
@@ -1302,36 +1354,49 @@
                 continue;
             }
             if (mutation.type === 'attributes') {
+                if (mutation.attributeName === 'role') {
+                    if (mutation.oldValue !== 'heading' && target.getAttribute('role') !== 'heading') continue;
+                    const link = target.closest('a[href]');
+                    if (!link) continue;
+                    if (link.matches(PEERS)) peerIndexDirty = true;
+                    else if (!link.matches(LINK_SELECTOR)) googleHints = null;
+                    queueRoot(link);
+                    continue;
+                }
                 if (mutation.attributeName === 'itemtype') {
                     queueRoot(knownContainer(target));
                     continue;
                 }
                 if (!isAnchorNode(target)) continue;
+                if (mutation.oldValue === target.getAttribute(mutation.attributeName)) continue;
                 if (TVDB_IDS.includes(mutation.attributeName)) {
-                    if (!target.matches(TVDB_LINK) || mutation.oldValue === target.getAttribute(mutation.attributeName)) continue;
+                    if (!target.matches(TVDB_LINK)) continue;
                     // A late ID can activate a legacy series link or split duplicate Google results.
                     peerIndexDirty = true;
                     queueRoot(target);
                     continue;
                 }
+                const wasMedia = mutation.attributeName === 'href' && /imdb\.com\/title\/|themoviedb\.org\/|thetvdb\.com\//.test(mutation.oldValue || '');
+                const media = target.matches(LINK_SELECTOR);
+                if (wasMedia && media) {
+                    // Tracking parameters do not change the title, its type or its peers.
+                    const old = extractMediaReference(target, mutation.oldValue);
+                    const next = extractMediaReference(target);
+                    if (old && next && referenceKey(old) === referenceKey(next)) continue;
+                }
                 if (googleHints && ((mutation.attributeName === 'href' && (target.matches(RESULT_LABELS)
+                    || (wasMedia && target.hasAttribute('aria-label'))
                     || /wikipedia\.org\/wiki\/|tv\.apple\.com\//.test(mutation.oldValue || '')
                     || target.querySelector('h3, [role="heading"]')))
                     || (mutation.attributeName === 'aria-label' && target.matches(LINK_SELECTOR)))) {
                     googleHints = null;
                     queueRoot(target);
                 }
-                const wasMedia = mutation.attributeName === 'href' && /imdb\.com\/title\/|themoviedb\.org\/|thetvdb\.com\//.test(mutation.oldValue || '');
-                if (!target.matches(LINK_SELECTOR) && !wasMedia) continue;
+                if (!media && !wasMedia) continue;
                 if (mutation.attributeName === 'href') {
                     if (target.matches(PEERS) || /themoviedb\.org\/|thetvdb\.com\//.test(mutation.oldValue || '')) peerIndexDirty = true;
-                    // A reused card can surrender ownership even when the replacement
-                    // is also a media link. Ignore tracking-only URL changes.
-                    if (isGoogle && wasMedia) {
-                        const old = extractMediaReference(mutation.oldValue);
-                        const next = extractMediaReference(target);
-                        if (!old || !next || referenceKey(old) !== referenceKey(next)) queueRoot(document);
-                    }
+                    // A reused card can surrender ownership even to another media link.
+                    if (isGoogle && wasMedia) queueRoot(document);
                 }
                 queueRoot(target);
                 queueRoot(knownContainer(target));
@@ -1339,6 +1404,7 @@
             }
             const heading = target?.closest?.(HEADING);
             if (googleHints && ((heading?.closest('a[href]') && !heading.closest(LINK_SELECTOR))
+                || (target?.closest('a[href]') && changed.some(node => touchesSelector(node, 'h3, [role="heading"]')))
                 || (hintCards.has(target?.closest(RESULT_CARD)) && (target.closest(SNIPPET)
                     || changed.some(node => touchesSelector(node, SNIPPET))))
                 || changed.some(node => touchesSelector(node, RESULT_HINTS)))) {
@@ -1348,14 +1414,18 @@
             if (usePeers && (target?.closest?.(PEERS) || heading?.querySelector(PEERS) || changed.some(node => touchesSelector(node, PEERS)))) {
                 peerIndexDirty = true;
                 queueRoot(target);
-            } else if (heading || changed.some(node => touchesSelector(node, LINK_SELECTOR + ', ' + HEADING))) {
-                queueRoot(target?.closest?.(LINK_SELECTOR) || target);
+            } else if (changed.some(node => touchesSelector(node, LINK_SELECTOR))) {
+                queueRoot(target);
+            } else if (isGoogle && location.pathname !== '/search' && changed.some(node => touchesSelector(node, HEADING))) {
+                queueRoot(target?.closest(LINK_SELECTOR) || target);
             }
             // Restoring a duplicate's remaining owner needs a fresh candidate scan.
             if (isGoogle && mutation.removedNodes.length && [...mutation.removedNodes].some(node => touchesSelector(node, LINK_SELECTOR))) {
                 queueRoot(document);
             }
-            queueRoot(knownContainer(target));
+            // A bare link under body doesn't make every text update on the page relevant.
+            const known = knownContainer(target);
+            if (!isGoogle || known !== document.body || target?.closest(LINK_SELECTOR)) queueRoot(known);
         }
     }
 
@@ -1400,7 +1470,7 @@
 
     new MutationObserver(handleMutations).observe(document.documentElement, {
         attributes: true,
-        attributeFilter: providerPage ? ['type'] : ['href', 'aria-label', 'title', 'itemtype', ...TVDB_IDS],
+        attributeFilter: providerPage ? ['type'] : ['href', 'aria-label', 'title', 'itemtype', ...TVDB_IDS, ...(isGoogle ? ['role'] : [])],
         attributeOldValue: !providerPage,
         characterData: true,
         childList: true,

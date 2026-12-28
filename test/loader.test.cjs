@@ -40,13 +40,18 @@ function runLoader({ configured = true, storage = new Map(), denyRequest = false
     const requests = [];
     const menus = new Map();
     const alerts = [];
+    const timers = new Map();
     let syntaxChecks = 0;
     const context = {
         Function: function (source) { syntaxChecks++; return new Function(source); },
         URL,
         location: { hostname },
         console: { error() {}, info() {}, warn() {} },
-        window: { alert: message => alerts.push(String(message)) },
+        window: {
+            alert: message => alerts.push(String(message)),
+            setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+            clearTimeout(fn) { timers.delete(fn); }
+        },
         GM_getValue: (key, fallback) => storage.has(key) ? storage.get(key) :
             (key === profileKey && configured ? profile : fallback),
         GM_setValue: (key, value) => storage.set(key, value),
@@ -62,7 +67,7 @@ function runLoader({ configured = true, storage = new Map(), denyRequest = false
         context.window.prompt = () => answers.shift();
         menus.get(menu)();
     }
-    return { alerts, context, menus, requests, storage, answer, syntaxChecks: () => syntaxChecks };
+    return { alerts, context, menus, requests, storage, timers, answer, syntaxChecks: () => syntaxChecks };
 }
 
 function cachedPage(source, extra = {}) {
@@ -282,8 +287,11 @@ test('library requests are read-only, coalesced, sanitized, and cached across pa
     assert.equal(request.method, 'GET');
     assert.equal(request.url, 'https://radarr.example.com/api/v3/movie');
     assert.equal(request.headers['X-Api-Key'], 'old-key');
-    request.onload({ status: 200, responseText: JSON.stringify([{ id: 7, tmdbId: 123, titleSlug: 'film', path: '/private', apiKey: 'secret', hasFile: true }]) });
+    request.onload({ status: 200, responseText: JSON.stringify([{ id: 7, tmdbId: 123, titleSlug: 'film', path: '/private', apiKey: 'secret', hasFile: true },
+        { id: 8, imdbId: null, tvdbId: '456', titleSlug: null }]) });
     const result = await first;
+    assert.equal(harness.timers.size, 0);
+    assert.equal(result.rows[1].tvdbId, '456');
     assert.equal(result.rows[0].tmdbId, 123);
     assert.equal(result.rows[0].path, undefined);
     assert.equal(result.rows[0].apiKey, undefined);
@@ -296,7 +304,9 @@ test('library requests are read-only, coalesced, sanitized, and cached across pa
 
 test('login pages and invalid library rows never cache empty or partial results', async () => {
     const { tab, read, cacheKey } = libraryTabs('tv');
-    for (const responseText of ['<html>Login required</html>', '{}', '[{"id":1},null]', '[{"id":0}]']) {
+    for (const responseText of ['<html>Login required</html>', '{}', '[{"id":1},null]', '[{"id":0}]',
+        '[{"id":1,"imdbId":{"path":"private"}}]', '[{"id":1,"tmdbId":[123]}]',
+        '[{"id":1,"tvdbId":true}]', '[{"id":1},{"id":2,"titleSlug":{"path":"private"}}]']) {
         const page = tab();
         const pending = read(page);
         page.requests[0].onload({ status: 200, responseText });
@@ -304,6 +314,59 @@ test('login pages and invalid library rows never cache empty or partial results'
         assert.equal((await read(page)).state, 'unavailable');
         assert.equal(page.requests.length, 1);
         assert.equal(page.storage.has(cacheKey), false);
+        assert.equal(page.timers.size, 0);
+    }
+});
+
+test('a silent library request times out once and late callbacks cannot overwrite a retry', async () => {
+    const { tab, read, reply, cacheKey } = libraryTabs();
+    const page = tab();
+    let now = Date.now(), aborts = 0;
+    page.context.Date = { now: () => now };
+    page.context.GM_xmlhttpRequest = request => {
+        page.requests.push(request);
+        return { abort() { aborts++; request.onabort(); } };
+    };
+    const pending = read(page);
+    const [[expire, delay]] = page.timers;
+    assert.equal(delay, 30_000);
+    now += delay;
+    expire();
+    assert.equal((await pending).state, 'unavailable');
+    assert.equal(aborts, 1);
+    assert.equal(page.timers.size, 0);
+    now += 59_999;
+    page.requests[0].onerror();
+    assert.equal((await read(page)).state, 'unavailable');
+    now++;
+    const retry = read(page);
+    reply(page.requests[1], 2);
+    assert.equal((await retry).rows[0].id, 2);
+    reply(page.requests[0], 1);
+    assert.equal(page.storage.get(cacheKey).rows[0].id, 2);
+    assert.equal(page.timers.size, 0);
+});
+
+test('overlapping library reads across tabs preserve the later request regardless of reply order', async () => {
+    for (const newerFirst of [true, false]) {
+        const { tab, read, reply, storage, cacheKey } = libraryTabs();
+        const first = tab(), second = tab(), third = tab();
+        let now = Date.now();
+        first.context.Date = second.context.Date = third.context.Date = { now: () => now };
+        const old = read(first);
+        now += 1000;
+        const fresh = read(second);
+        now += 1000;
+        if (!newerFirst) reply(first.requests[0], 1);
+        reply(second.requests[0], 2);
+        const savedAt = now;
+        now += 1000;
+        if (newerFirst) reply(first.requests[0], 1);
+        assert.equal((await old).rows[0].id, newerFirst ? 2 : 1);
+        assert.equal((await fresh).rows[0].id, 2);
+        assert.equal(storage.get(cacheKey).at, savedAt);
+        assert.equal((await read(third)).rows[0].id, 2);
+        assert.equal(third.requests.length, 0);
     }
 });
 
@@ -494,6 +557,37 @@ function beginUpdate(page) {
 function manualUpdate(page, source) {
     download(beginUpdate(page), source, 'next');
 }
+
+test('manual checks keep the reload hint until the cached core is active', () => {
+    const page = cachedPage(core('1.0.0'));
+    const next = core('1.1.0');
+    manualUpdate(runLoader({ storage: page.storage }), next);
+    manualUpdate(page, next);
+    assert.match(page.alerts.at(-1), /1\.1\.0.*Reload the page/);
+    beginUpdate(page).onload({ status: 304 });
+    assert.match(page.alerts.at(-1), /1\.1\.0.*Reload the page/);
+    const refreshed = runLoader({ storage: page.storage });
+    manualUpdate(refreshed, next);
+    assert.match(refreshed.alerts.at(-1), /current \(1\.1\.0\)/);
+});
+
+test('a clock correction cannot indefinitely suppress core checks or undo request ordering', () => {
+    const source = core('1.0.0');
+    const future = Date.now() + 86_400_000;
+    const page = cachedPage(source, { [STORAGE.lastAttempt]: future });
+    assert.equal(page.requests.length, 1);
+    assert.ok(page.storage.get(STORAGE.lastAttempt) <= Date.now());
+    download(page.requests[0], source);
+    assert.equal(runLoader({ storage: page.storage }).requests.length, 0);
+    page.storage.set(STORAGE.lastAttempt, future);
+    manualUpdate(page, source);
+    assert.ok(page.storage.get(STORAGE.lastAttempt) <= Date.now());
+    const near = Date.now() + 1_000;
+    page.storage.set(STORAGE.lastAttempt, near);
+    assert.equal(runLoader({ storage: page.storage }).requests.length, 0);
+    manualUpdate(page, source);
+    assert.ok(page.storage.get(STORAGE.lastAttempt) > near);
+});
 
 test('first good startup retires the fallback, old signatures and both legacy sources', () => {
     const current = core('1.1.0');
