@@ -226,6 +226,26 @@ for (const [type, service] of Object.entries(services)) {
     });
 }
 
+test('a backward clock change expires both library snapshots and failure backoff', async t => {
+    const h = setup(t, ['movie']);
+    await h.settle();
+    respond(h.pending('movie')[0], rows('movie', 1));
+    await h.settle();
+    h.advance(-60_000);
+    h.focus();
+    await h.settle();
+    assert.equal(h.pending('movie').length, 2);
+    h.pending('movie')[1].onerror();
+    await h.settle();
+    h.advance(-60_000);
+    h.focus();
+    await h.settle();
+    assert.equal(h.pending('movie').length, 3);
+    respond(h.pending('movie')[2], []);
+    await h.settle();
+    assert.match(h.button('movie').title, /Not in library/);
+});
+
 test('one menu refresh updates both services and clears successful cached status', async t => {
     const h = setup(t);
     await h.settle();

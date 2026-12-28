@@ -206,6 +206,19 @@ test('live metadata can confirm a downgrade independent of the public release an
     assert.match(higher.text(), /Reload this tab/);
 });
 
+test('only a later live reinstall of the running version clears a saved downgrade', t => {
+    const { tab, storage } = installation(t);
+    const higher = tab(published, 100);
+    higher.open();
+    tab(running, 200);
+    for (const lastModified of [undefined, 100, 200, 300]) {
+        higher.w.GM_info.script = { version: published, lastModified };
+        higher.wake();
+        assert.equal(higher.text().includes('Reload this tab'), lastModified !== 300);
+    }
+    assert.equal(storage.get(installedKey).version, running, 'refresh never rewrites installation history');
+});
+
 test('a lower saved version needs a later timestamp than the running tab to prompt reload', async t => {
     const { tab, storage } = installation(t);
     const dated = tab(published, 200);
@@ -324,6 +337,28 @@ test('a newly excluded page cannot send a scheduled or manual release check', as
     h.manual();
     await advance(h);
     assert.equal(requests.length, 0);
+});
+
+test('excluding a page mid-request discards the release but preserves the hourly limit', async t => {
+    const { tab, advance, requests, storage } = installation(t);
+    const key = 'imdbRsLoader.published.v1';
+    storage.set(key, { version: running, lastAttempt: Date.now() - hour });
+    const h = tab();
+    h.open();
+    await advance(h);
+    const profile = storage.get(profileKey);
+    storage.set(profileKey, { ...profile, excludedDomains: ['example.org'] });
+    respond(requests[0]);
+    await h.settle();
+    assert.equal(storage.get(key).version, running);
+    storage.set(profileKey, profile);
+    const next = tab();
+    next.open();
+    await advance(next);
+    assert.equal(requests.length, 1);
+    next.manual();
+    await advance(next);
+    assert.equal(requests.length, 2);
 });
 
 test('a stalled loader check times out and its late response cannot replace a newer release', async t => {

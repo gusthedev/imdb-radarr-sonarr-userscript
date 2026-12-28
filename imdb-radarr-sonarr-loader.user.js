@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Smart + Global)
 // @namespace    http://tampermonkey.net/
-// @version      5.8.9
+// @version      5.8.10
 // @updateURL    https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @description  Loads the shared IMDb/TMDB/TVDB-to-Radarr/Sonarr script with private local configuration.
@@ -136,37 +136,57 @@
         if (!connection.baseUrl || !connection.apiKey) return Promise.resolve({ state: 'unconfigured' });
         if (connection.request) return connection.request;
         const cacheKey = libraryCacheKey(type);
-        const cached = GM_getValue(cacheKey, null);
-        const now = Date.now();
-        if (cached?.revision === connection.revision && cached.baseUrl === connection.baseUrl && Array.isArray(cached.rows)
-            && cached.at <= now && now - cached.at < LIBRARY_TTL) {
-            return Promise.resolve({ state: 'ready', rows: cached.rows, at: cached.at });
+        function freshCache(now) {
+            const cached = GM_getValue(cacheKey, null);
+            if (cached?.revision === connection.revision && cached.baseUrl === connection.baseUrl && Array.isArray(cached.rows)
+                && cached.at <= now && now - cached.at < LIBRARY_TTL) return cached;
         }
-        if (connection.failedAt != null && now - connection.failedAt < 60_000) return Promise.resolve({ state: 'unavailable' });
+        const ready = ({ rows, at }) => ({ state: 'ready', rows, at });
+        const startedAt = Date.now();
+        const cached = freshCache(startedAt);
+        if (cached) return Promise.resolve(ready(cached));
+        const failureAge = startedAt - connection.failedAt;
+        if (failureAge >= 0 && failureAge < 60_000) return Promise.resolve({ state: 'unavailable' });
         // Check shared storage even if this tab has not regained focus yet.
         const current = () => libraryStates.get(type) === connection && isCurrent(type, connection);
         const request = new Promise(resolve => {
-            const fail = () => {
-                if (current()) connection.failedAt = Date.now();
-                resolve({ state: 'unavailable' });
+            let handle, settled = false;
+            const finish = result => {
+                settled = true;
+                window.clearTimeout(timer);
+                resolve(result);
             };
+            const fail = () => {
+                if (settled) return;
+                connection.failedAt = Date.now();
+                finish({ state: 'unavailable' });
+            };
+            // Anonymous requests can ignore the manager's timeout.
+            const timeout = 30_000;
+            const timer = window.setTimeout(() => {
+                fail();
+                try { handle?.abort?.(); } catch { /* Already closed. */ }
+            }, timeout);
             try {
                 const base = serviceUrl(connection.baseUrl);
                 if (!base) return fail();
                 const url = base + '/api/v3/' + (type === 'tv' ? 'series' : 'movie');
-                GM_xmlhttpRequest({
-                    method: 'GET', url, timeout: 30_000, redirect: 'error', anonymous: true,
+                handle = GM_xmlhttpRequest({
+                    method: 'GET', url, timeout, redirect: 'error', anonymous: true,
                     headers: { 'X-Api-Key': connection.apiKey, Accept: 'application/json' },
                     onload(response) {
+                        if (settled) return;
                         try {
                             if (response.status !== 200) return fail();
-                            if (!current()) return resolve({ state: 'unavailable' });
+                            if (!current()) return finish({ state: 'unavailable' });
                             const data = JSON.parse(response.responseText);
                             if (!Array.isArray(data)) return fail();
                             // Validate and project in one pass. Never cache paths, artwork, or credentials.
                             const rows = [];
+                            const validField = value => value == null || typeof value === 'string' || Number.isSafeInteger(value);
                             for (const item of data) {
-                                if (!Number.isInteger(item?.id) || item.id <= 0) return fail();
+                                if (!Number.isSafeInteger(item?.id) || item.id <= 0 || !validField(item.imdbId)
+                                    || !validField(item.tmdbId) || !validField(item.tvdbId) || !validField(item.titleSlug)) return fail();
                                 rows.push({
                                     id: item.id, imdbId: item.imdbId || '', tmdbId: item.tmdbId || 0,
                                     tvdbId: item.tvdbId || 0, titleSlug: item.titleSlug || '',
@@ -174,11 +194,15 @@
                                     hasFile: type === 'movie' ? item.hasFile === true : (item.statistics?.episodeFileCount || 0) > 0
                                 });
                             }
-                            if (!current()) return resolve({ state: 'unavailable' });
+                            if (!current()) return finish({ state: 'unavailable' });
+                            // A later request in another tab may have finished first.
+                            const at = Date.now();
+                            const latest = freshCache(at);
+                            if (latest && (latest.startedAt ?? latest.at) >= startedAt) return finish(ready(latest));
                             const { baseUrl, revision } = connection;
-                            GM_setValue(cacheKey, { baseUrl, revision, at: Date.now(), rows });
+                            GM_setValue(cacheKey, { baseUrl, revision, startedAt, at, rows });
                             delete connection.failedAt;
-                            resolve({ state: 'ready', rows });
+                            finish(ready({ rows, at }));
                         } catch { fail(); }
                     },
                     onerror: fail, ontimeout: fail, onabort: fail
@@ -331,13 +355,26 @@
         if (pending === nextSource) GM_deleteValue(STORAGE.fallbackSource);
     }
 
+    function lastCoreAttempt() {
+        const last = Number(GM_getValue(STORAGE.lastAttempt, 0));
+        // Concurrent attempts can advance the timestamp by a few milliseconds.
+        // Treat a timestamp more than one request timeout ahead as a clock correction.
+        return last <= Date.now() + REQUEST_TIMEOUT ? last : 0;
+    }
+
+    function notifyCoreStatus(core) {
+        notifyManual(core.source === activeCore?.source
+            ? `The shared core is current (${core.version}).`
+            : `Shared core ${core.version} was saved. Reload the page to use it.`);
+    }
+
     function checkForSharedCoreUpdate(manual = false) {
         if (updateInFlight) {
             if (manual) notifyManual('An update check is already running.');
             return;
         }
 
-        const attempt = Math.max(Date.now(), (Number(GM_getValue(STORAGE.lastAttempt, 0)) || 0) + 1);
+        const attempt = Math.max(Date.now(), lastCoreAttempt() + 1);
         GM_setValue(STORAGE.lastAttempt, attempt);
 
         if (!activeCore && GM_getValue(STORAGE.source, '')) startCachedCore();
@@ -386,7 +423,7 @@
 
                 if (response.status === 304 && primary) {
                     if (!activeCore) executeSharedCore(cached);
-                    if (manual) notifyManual(`The shared core is current (${cached.version}).`);
+                    if (manual) notifyCoreStatus(cached);
                     return;
                 }
                 if (response.status !== 200) return fail(`GitHub returned HTTP ${response.status}.`);
@@ -411,11 +448,8 @@
                 else GM_deleteValue(STORAGE.etag);
 
                 if (manual) {
-                    notifyManual(executedNow
-                        ? `Shared core ${version} was saved and started.`
-                        : changed
-                        ? `Shared core ${version} was saved. Reload the page to use it.`
-                        : `The shared core is current (${version}).`);
+                    if (executedNow) notifyManual(`Shared core ${version} was saved and started.`);
+                    else notifyCoreStatus(next);
                 } else if (changed && primary) {
                     console.info(`[IMDb to Radarr/Sonarr loader] Shared core ${version} cached for the next page load.`);
                 }
@@ -440,7 +474,7 @@
     }
 
     // Only local Tampermonkey metadata can establish which loader was installed.
-    const LOADER_VERSION = '5.8.9';
+    const LOADER_VERSION = '5.8.10';
     const stable = value => typeof value === 'string' && value.length <= 47
         && /^(?:0|[1-9]\d{0,14})(?:\.(?:0|[1-9]\d{0,14})){2}$/.test(value);
     function release(info) {
@@ -471,8 +505,12 @@
         const latest = release(GM_getValue(STORAGE.installed)) || running;
         const live = release(scriptInfo());
         // Some managers update GM_info in place. Others only expose new installs in fresh tabs.
-        if (live && live.version !== running.version && newerInstallation(live, latest)) return live;
-        return latest;
+        if (live?.version === running.version) {
+            // A restored version must be dated later than both the startup and the saved install.
+            return latest.lastModified && live.lastModified > Math.max(running.lastModified, latest.lastModified)
+                ? live : latest;
+        }
+        return live && newerInstallation(live, latest) ? live : latest;
     }
     try {
         // Record on startup only. Resuming an old tab must never undo a later installation.
@@ -572,8 +610,11 @@
             const lastAttempt = Date.now();
             GM_setValue(STORAGE.published, { ...claim, lastAttempt });
             const version = await fetchLoaderVersion();
-            if (owns()) GM_setValue(STORAGE.published, pageAllowed()
-                ? { version: version || claim.version, lastAttempt, failed: !version } : last);
+            if (owns()) {
+                // Once sent, even a discarded response counts toward the hourly limit.
+                const accepted = pageAllowed() && version;
+                GM_setValue(STORAGE.published, { version: accepted || claim.version, lastAttempt, failed: !accepted });
+            }
             refreshSettings();
         } catch {
             if (settings) {
@@ -763,7 +804,7 @@
 
     startCachedCore();
 
-    const lastAttempt = Number(GM_getValue(STORAGE.lastAttempt, 0)) || 0;
+    const lastAttempt = lastCoreAttempt();
     // A recent failed request must never strand a page without a core. When
     // nothing initialized, recover immediately; only throttle background
     // update checks while a working core is already active.

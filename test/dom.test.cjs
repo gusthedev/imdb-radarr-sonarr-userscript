@@ -305,7 +305,104 @@ test('manual refresh replaces a pending core request and ignores its late reject
     assert.equal(requests.length, 2);
 });
 
-test('Google scans each mixed result card once without document ownership scans or cloned cards', async t => {
+test('nested results own only their own buttons through focus and in-place changes', async t => {
+    const html = '<article><a href="https://imdb.com/title/tt1/">First (Movie)</a>'
+        + '<ul><li><a href="https://imdb.com/title/tt2/">Second (TV Series)</a></li></ul></article>';
+    const h = setup(t, html, 'https://example.org/');
+    const d = h.w.document;
+    await h.settle();
+    assert.deepEqual(actions(d), ['Radarr', 'Sonarr']);
+    const second = d.querySelector('li button');
+    d.querySelector('article > a').remove();
+    h.w.dispatchEvent(new h.w.Event('focus'));
+    await h.settle();
+    assert.deepEqual(actions(d), ['Sonarr']);
+    h.w.dispatchEvent(new h.w.Event('focus'));
+    await h.settle();
+    assert.equal(d.querySelector('button'), second);
+    assert.match(destination(second), /tt2$/);
+});
+
+test('a link acting as its own result keeps a single button on focus and removes it with the link', async t => {
+    for (const [url, attribute] of [
+        ['https://example.org/', 'role="listitem"'],
+        ['https://duckduckgo.com/?q=movie', 'data-testid="result"']
+    ]) {
+        const h = setup(t, `<section><a ${attribute} href="https://imdb.com/title/tt1/">First (Movie)</a></section>`, url);
+        const d = h.w.document;
+        await h.settle();
+        const button = d.querySelector('button');
+        h.w.dispatchEvent(new h.w.Event('focus'));
+        await h.settle();
+        assert.deepEqual(actions(d), ['Radarr']);
+        assert.equal(d.querySelector('button'), button);
+        d.querySelector('a').remove();
+        await h.settle();
+        assert.deepEqual(actions(d), []);
+    }
+});
+
+test('a moved Google link leaves no action behind on the original result', async t => {
+    const h = setup(t, '<section></section>' + result('Moved (TV Series)'), google);
+    await h.settle();
+    const d = h.w.document;
+    d.querySelector('section').append(d.querySelector('a'));
+    await h.settle();
+    assert.deepEqual(actions(d.querySelector('article')), []);
+    assert.deepEqual(actions(d.querySelector('section')), ['Sonarr']);
+    assert.equal(d.querySelectorAll('[data-promoted]').length, 1);
+    const nested = d.createElement('div');
+    d.querySelector('section').append(nested);
+    nested.append(d.querySelector('a'));
+    await h.settle();
+    assert.deepEqual(actions(nested), ['Sonarr']);
+    assert.equal(d.querySelectorAll('[data-promoted]').length, 1);
+});
+
+test('a Google citation gaining a heading cannot keep a stale ID when retargeted', async t => {
+    const h = setup(t, '<section><a href="https://imdb.com/title/tt7/">IMDb</a></section>'
+        + result('Another (Movie)', 'tt2'), google);
+    const d = h.w.document;
+    await h.settle();
+    const link = d.querySelector('section a');
+    link.innerHTML = '<h3>Series (TV Series)</h3>';
+    await h.settle();
+    link.href = 'https://imdb.com/title/tt8/';
+    await h.settle();
+    assert.deepEqual(actions(link.parentElement), ['Sonarr']);
+    assert.match(destination(link.nextElementSibling.querySelector('button')), /tt8$/);
+    assert.equal(shortcut(d).querySelector('select').options.length, 2);
+    link.textContent = 'IMDb';
+    await h.settle();
+    link.href += 'episodes/';
+    await h.settle();
+    assert.deepEqual(actions(link.parentElement), []);
+    assert.match(destination(shortcut(d).querySelector('.mdblist-btn')), /tt2$/);
+});
+
+test('Google ignores tracking-only URLs, unrelated headings and distant clock updates', async t => {
+    const h = setup(t, '<section><a href="https://imdb.com/title/tt7/">IMDb</a></section>'
+        + '<a href="https://imdb.com/title/tt1/" aria-label="Film (movie)">6.0</a>'
+        + result('Film', 'tt1') + '<article><a href="https://themoviedb.org/tv/7"><h3>Maze</h3></a></article>'
+        + '<aside id="clock">0</aside>', google);
+    await h.settle();
+    const d = h.w.document, links = d.querySelectorAll('article a'), before = h.scans();
+    const computedStyle = h.w.getComputedStyle;
+    let reads = 0;
+    h.w.getComputedStyle = function (...args) { reads++; return computedStyle.apply(this, args); };
+    d.getElementById('clock').textContent = '1';
+    await h.settle();
+    d.body.insertAdjacentHTML('beforeend', '<section><h2>More news</h2></section>');
+    await h.settle();
+    for (const link of links) {
+        link.search = '?ref=tracking';
+        await h.settle();
+    }
+    assert.equal(h.scans(), before);
+    assert.equal(reads, 0);
+});
+
+test('Google groups mixed results without rescanning cards or cloning nodes', async t => {
     const h = setup(t, '', 'https://www.google.com/search?q=films');
     await h.settle();
     let ownerScans = 0, clones = 0, cardScans = 0;
@@ -325,7 +422,7 @@ test('Google scans each mixed result card once without document ownership scans 
         : '<article><a href="https://themoviedb.org/movie/' + (i + 1) + '"><h3>Film ' + i + '</h3></a></article>').join('');
     await h.settle();
     assert.equal(query('.mdblist-link-wrap').length, 40);
-    assert.ok(cardScans <= 40, 'at most one link scan per card');
+    assert.equal(cardScans, 0, 'the initial link scan already identified every card');
     assert.equal(ownerScans, 0);
     assert.equal(clones, 0);
 });
@@ -452,6 +549,18 @@ test('an IMDb episode opens the parent series or skips a missing identity', asyn
     assert.equal(providerButton(h.w.document), undefined);
 });
 
+test('duplicate IMDb episode records need a single distinct parent regardless of order', t => {
+    const episode = { '@type': 'TVEpisode', url: '/title/tt33/' };
+    const parent = id => ({ ...episode, partOfSeries: { url: '/title/' + id + '/' } });
+    const show = parent('tt32');
+    const page = records => setup(t, '<script type="application/ld+json">'
+        + JSON.stringify({ '@graph': records }) + '</script>', 'https://imdb.com/title/tt33/').w.document;
+    for (const records of [[episode, show], [show, episode], [parent('tt33'), show, show]]) {
+        assert.equal(destination(providerButton(page(records))), 'https://sonarr.example.com/add/new?term=imdb%3Att32');
+    }
+    assert.equal(providerButton(page([show, parent('tt34')])), undefined);
+});
+
 test('IMDb metadata is reused by ID without leaking inferred types or requiring a second library', async t => {
     const memory = new Map(), reads = [];
     const cfg = { getTitleType: id => memory.get(id), rememberTitleType: (id, type) => memory.set(id, type) };
@@ -510,6 +619,14 @@ test('an excluded domain is intentionally inactive for older loaders', t => {
     assertInstanceVersion(h.w);
     assert.equal(h.w[Symbol.for('shared.imdb.radarr.sonarr.instance')].disabled, true);
     assert.equal(h.w.document.querySelector('button, style'), null);
+});
+
+test('a synopsis inside an IMDb link does not override an ambiguous heading or an accessible label', t => {
+    const html = '<article><a href="https://imdb.com/title/tt1"><h3>Fargo (1996) - IMDb</h3>'
+        + '<p>This film inspired a new TV series.</p></a></article>';
+    assert.deepEqual(actions(setup(t, html, google).w.document), ['Radarr', 'Sonarr']);
+    const labeled = html.replace('<a ', '<a aria-label="Fargo (film)" ');
+    assert.deepEqual(actions(setup(t, labeled, google).w.document), ['Radarr']);
 });
 
 test('single-result synopses are not labels, standalone types and schema metadata count', async t => {
@@ -589,6 +706,15 @@ test('late TVDB IDs update both Google controls and clear stale Sonarr matches',
     await check('Sonarr', 'Search Sonarr', '/add/new?term=Meridian');
 });
 
+test('TVDB ignores invalid duplicates before the first valid ID of each query key', t => {
+    const queries = ['id=&id=45&ID=47', 'id=bad&ID=45&seriesid=47', 'seriesid=bad&SeriesID=45'];
+    const html = queries.map(query => '<article><a href="https://thetvdb.com/series/show?'
+        + query + '" data-tvdb-id="46">Show</a></article>').join('');
+    const d = setup(t, html, 'https://catalog.example.org/').w.document;
+    assert.deepEqual([...d.querySelectorAll('.mdblist-btn')].map(destination),
+        queries.map(() => 'https://sonarr.example.com/add/new?term=tvdb%3A45'));
+});
+
 test('late TVDB IDs respect URL precedence on a generic page and ignore unrelated links', async t => {
     const h = setup(t, '<article><a href="https://thetvdb.com/series/meridian?id=12">Meridian</a></article>'
         + '<aside><a href="/about">About</a></aside>', 'https://catalog.example.org/');
@@ -613,6 +739,17 @@ test('late TVDB IDs respect URL precedence on a generic page and ignore unrelate
     delete link.dataset.tvdbId;
     await h.settle();
     assert.match(target(), /term=Meridian$/);
+});
+
+test('a numeric TVDB slug can gain a query ID that overrides its data attribute', async t => {
+    const h = setup(t, '<article><a href="https://thetvdb.com/series/42" data-tvdb-id="123">Series</a></article>', google);
+    const d = h.w.document;
+    await h.settle();
+    const term = () => destination(shortcut(d).querySelector('.mdblist-btn'));
+    assert.match(term(), /tvdb%3A123$/);
+    d.querySelector('a').search = '?id=42';
+    await h.settle();
+    assert.match(term(), /tvdb%3A42$/);
 });
 
 test('late TVDB IDs restore an earlier Google duplicate when the winning link changes ID', async t => {
@@ -757,6 +894,39 @@ test('same-name Google releases have a working picker and year-specific queries 
     assert.equal(d.querySelectorAll('[data-promoted]').length, 1);
 });
 
+test('a library hit cannot hide a different IMDb ID with the same title, type and year', async t => {
+    let complete;
+    const h = setup(t, result('Example (Movie 2024)', 'tt11') + result('Example (Movie 2024)', 'tt12'),
+        google, { readLibrary: () => new Promise(resolve => { complete = resolve; }) });
+    await h.settle();
+    const root = shortcut(h.w.document), picker = root.querySelector('select');
+    picker.selectedIndex = 0;
+    picker.dispatchEvent(new h.w.Event('change'));
+    complete({ state: 'ready', rows: [{ imdbId: 'tt12', titleSlug: 'different-film' }] });
+    await h.settle();
+    assert.equal(picker.options.length, 2);
+    assert.match(destination(root.querySelector('.mdblist-btn')), /tt11$/);
+    picker.value = 'imdb:tt12:unknown';
+    picker.dispatchEvent(new h.w.Event('change'));
+    assert.match(destination(root.querySelector('.mdblist-btn')), /movie\/different-film$/);
+});
+
+test('a third provider result cannot collapse two distinct IMDb titles into one choice', async t => {
+    const pair = result('Example (Movie 2024)', 'tt11') + result('Example (Movie 2024)', 'tt12');
+    const other = '<article><a href="https://themoviedb.org/movie/17"><h3>Example (2024)</h3></a></article>';
+    for (const cards of [other + pair, pair + other]) {
+        const h = setup(t, cards, google);
+        await h.settle();
+        const root = shortcut(h.w.document);
+        const labels = [...root.querySelectorAll('option')].map(option => option.textContent);
+        assert.deepEqual(labels.sort(), ['Example (2024) · IMDb tt11', 'Example (2024) · IMDb tt12', 'Example (2024) · TMDB 17']);
+        h.w.document.querySelector('a[href*="tt11"]').closest('article').remove();
+        await h.settle();
+        assert.equal(root.querySelectorAll('option').length, 1);
+        assert.equal(root.querySelector('strong').textContent, 'Example (2024)');
+    }
+});
+
 test('Google switches to the remaining result and removes the shortcut only after the last one leaves', async t => {
     const h = setup(t, result('Some other movie (Movie 2023)', 'tt21') + result('Arrival (2016) - IMDb', 'tt22'),
         'https://www.google.com/search?q=Arrival+2016+imdb', {
@@ -855,6 +1025,28 @@ for (const [first, second, expected] of [
     d.querySelector('article:last-of-type').remove();
     await h.settle();
     assert.deepEqual(actions(root), ['Add to Radarr', 'Add to Sonarr']);
+});
+
+test('review headings retain subtitles after a colon but still recognize review labels', t => {
+    const reviews = evidence('a.example', 'Alien: Earth - Season 1') + evidence('b.example', 'Alien: Earth - Episodes');
+    const movie = setup(t, result('Alien (1979) - IMDb') + reviews, google).w.document;
+    assert.deepEqual(actions(movie), ['Radarr', 'Sonarr']);
+    const series = setup(t, result('Alien: Earth') + reviews, google).w.document;
+    assert.deepEqual(actions(series), ['Sonarr']);
+    const film = setup(t, result('Alien') + evidence('a.example', 'Alien: Film Review')
+        + evidence('b.example', 'Alien: Movie Review'), google).w.document;
+    assert.deepEqual(actions(film), ['Radarr']);
+});
+
+test('Google review sites need compatible release years and keep numeric titles intact', t => {
+    const html = result('Star Trek - IMDb') + evidence('a.example', 'Star Trek (1979) - Film review');
+    for (const [suffix, expected] of [[' (2009)', ['Radarr', 'Sonarr']], [' (1979)', ['Radarr']], ['', ['Radarr']]]) {
+        const d = setup(t, html + evidence('b.example', 'Star Trek' + suffix + ' - Movie review'), google).w.document;
+        assert.deepEqual(actions(d), expected, suffix);
+    }
+    const numeric = result('1917 (2019)') + evidence('a.example', '1917 (2019) - Movie review')
+        + evidence('b.example', '1917 - Film review');
+    assert.deepEqual(actions(setup(t, numeric, google).w.document), ['Radarr']);
 });
 
 test('conflicting hints keep both services and unrelated updates never rescan results', async t => {
@@ -1197,6 +1389,40 @@ test('Google stops counting two review links when they change to the same site',
     assert.deepEqual(actions(shortcut(d)), ['Add to Radarr', 'Add to Sonarr']);
 });
 
+test('a removed or restored review heading updates Google classification', async t => {
+    const h = setup(t, result('Example') + evidence('a.example', 'Example - Movie')
+        + evidence('b.example', 'Example - Film'), google);
+    await h.settle();
+    const d = h.w.document, link = d.querySelector('article:last-child a'), heading = link.querySelector('h3');
+    assert.deepEqual(actions(d), ['Radarr']);
+    heading.remove();
+    await h.settle();
+    assert.deepEqual(actions(d), ['Radarr', 'Sonarr']);
+    link.append(heading);
+    await h.settle();
+    assert.deepEqual(actions(d), ['Radarr']);
+    link.innerHTML = '<span>Example - Film</span>';
+    await h.settle();
+    assert.deepEqual(actions(d), ['Radarr', 'Sonarr']);
+    link.firstChild.setAttribute('role', 'heading');
+    await h.settle();
+    assert.deepEqual(actions(d), ['Radarr']);
+    link.firstChild.removeAttribute('role');
+    await h.settle();
+    assert.deepEqual(actions(d), ['Radarr', 'Sonarr']);
+});
+
+test('a retargeted Google rating no longer classifies its former IMDb result', async t => {
+    const h = setup(t, result('Example') + '<aside><a href="https://imdb.com/title/tt77/" '
+        + 'aria-label="Example (film)">6.0</a></aside>', google);
+    const d = h.w.document;
+    await h.settle();
+    assert.deepEqual(actions(d), ['Radarr']);
+    d.querySelector('aside a').href = 'https://example.org/';
+    await h.settle();
+    assert.deepEqual(actions(d), ['Radarr', 'Sonarr']);
+});
+
 test('a Google shortcut removed by the host is restored without changing the inline owner', async t => {
     const h = setup(t, result('Example (TV Series)'), google);
     const d = h.w.document;
@@ -1250,6 +1476,8 @@ test('a confirmed library match that expires no longer overrides an explicit tit
     const d = h.w.document;
     await h.settle();
     assert.deepEqual(actions(d.querySelector('article')), ['✓ In Radarr']);
+    // Only the TV-labelled result remains. Its Radarr hit still needs renewal.
+    d.querySelectorAll('article')[1].remove();
     present = false;
     h.w.dispatchEvent(new h.w.Event('focus'));
     await h.settle();
