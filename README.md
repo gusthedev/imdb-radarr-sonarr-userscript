@@ -30,7 +30,7 @@ Open **IMDb settings** in Tampermonkey or **… → Settings** on a title. The d
 
 ## Using the controls
 
-Core 5.8.10 works with existing loaders. Select **Check for shared-core updates now** and reload a result or title page. The script opens a search or an existing title in your app. You still confirm any addition there.
+Core 5.8.11 works with existing loaders. Select **Check for shared-core updates now** and reload a result or title page. The script opens a search or an existing title in your app. You still confirm any addition there.
 
 - A film icon opens Radarr and a TV icon opens Sonarr. A green check means the exact ID matched your library. The options button **…** shows the title, provider ID, reason for the choice, library status and current core version. On an IMDb result you can choose the other service there.
 - On IMDb, TMDB and TVDB, one control appears near the top of the title page. On Google, any inline title button triggers a shortcut in the upper right. Search terms rank the choices, so adding an actor’s name still works. Use the dropdown to switch titles or **×** to restore all inline buttons for this search. Only the selected button moves to the top. Identical dropdown labels include the provider and ID to help you tell them apart.
@@ -43,6 +43,8 @@ Core 5.8.10 works with existing loaders. Select **Check for shared-core updates 
 TMDB and TVDB URLs identify the type directly. On IMDb pages the script reads the current title’s structured data and ignores unrelated recommendations. For an IMDb episode or season with a linked parent series, the button uses that series ID. Without a parent ID, the script skips that episode or season.
 
 For IMDb search results the script prioritizes exact library matches when available, then a confirmed IMDb type, then labels for that result. On Google and DuckDuckGo, matching TMDB or TVDB titles can supply a hint when their types agree. The comparison retains years and non-Latin letters. An ambiguous result defaults to both services. A single release year alone is inconclusive.
+
+Google related searches can also disambiguate a dated result. For example, **The Heat (2013 movie)** can identify **The Heat (2013)** as a film when the visible suggestion and its search query agree. The title and year must both match. This hint stays on the page and never becomes a saved IMDb type.
 
 The new loader remembers up to 500 confirmed IMDb IDs, their type and a timestamp in Tampermonkey storage for up to 90 days. It never learns from search guesses. Returning to a search tab picks up newly confirmed titles. No extra metadata service or API key is required.
 

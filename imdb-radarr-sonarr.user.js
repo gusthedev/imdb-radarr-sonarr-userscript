@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Shared Core)
 // @namespace    shared.imdb.radarr.sonarr
-// @version      5.8.10
+// @version      5.8.11
 // @description  Adds Radarr and Sonarr controls for canonical IMDb, TMDB, and TVDB titles using loader-provided endpoints.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -18,7 +18,7 @@
 (function () {
     'use strict';
 
-    const CORE_VERSION = '5.8.10';
+    const CORE_VERSION = '5.8.11';
     const INSTANCE_KEY = Symbol.for('shared.imdb.radarr.sonarr.instance');
     if (globalThis[INSTANCE_KEY]) return;
 
@@ -946,9 +946,24 @@
         return null;
     }
 
+    // A related search can disambiguate a dated IMDb result. Require the
+    // displayed label and the actual Google query to say the same thing.
+    const RELATED_SEARCH = 'a[href*="/search?"]:is([href*="("], [href*="%28"])';
+    function relatedType(link) {
+        if (link.origin !== location.origin || link.pathname !== '/search') return;
+        const query = new URLSearchParams(link.search).get('q');
+        if (!query || query.length > 180 || query !== link.textContent.trim()) return;
+        const parts = query.match(/^(.+?)\s+\(((?:19|20)\d{2}) (movie|film|tv series|tv show|miniseries)\)$/i);
+        if (!parts) return;
+        return {
+            name: normalizeComparableTitle(parts[1]), year: parts[2],
+            type: /^(movie|film)$/i.test(parts[3]) ? 'movie' : 'tv', related: true
+        };
+    }
+
     // Read a bounded set of result labels once. Never read the whole page's
     // innerText or initiate a lookup just to classify a title.
-    const RESULT_LABELS = TITLE_HINTS + ', a[href*="imdb.com/title/"][aria-label]';
+    const RESULT_LABELS = TITLE_HINTS + ', a[href*="imdb.com/title/"][aria-label], ' + RELATED_SEARCH;
     const RESULT_HINTS = RESULT_LABELS + ', a[href] h3, a[href] [role="heading"]';
     const RESULT_CARD = 'article, [data-sokoban-container], .MjjYud, .g';
     const SNIPPET = '[data-sncf], .VwiC3b, p';
@@ -961,7 +976,10 @@
         for (let i = 0; i < Math.min(results.length, 40); i++) {
             const node = results[i];
             if (isAnchorNode(node)) {
-                if (node.matches(TITLE_HINTS)) {
+                if (node.matches(RELATED_SEARCH)) {
+                    const related = relatedType(node);
+                    if (related) hints.push(related);
+                } else if (node.matches(TITLE_HINTS)) {
                     const typed = typedTitle(node);
                     if (typed) hints.push({ ...typed, name: normalizeComparableTitle(typed.title) });
                 } else {
@@ -996,14 +1014,16 @@
         const intent = searchIntent();
         if (!intent?.general) return null;
         const { name, year } = group.searchTitle;
-        const labels = new Set(), years = new Set(), votes = { movie: new Set(), tv: new Set() };
+        const labels = new Set(), related = new Set(), years = new Set(), votes = { movie: new Set(), tv: new Set() };
         for (const hint of resultHints()) {
             if (hint.id) {
                 if (hint.id === group.reference.id) labels.add(hint.type);
                 continue;
             }
             if (hint.name !== name || (year && hint.year && hint.year !== year)) continue;
-            if (hint.host) {
+            if (hint.related) {
+                if (hint.year === year) related.add(hint.type);
+            } else if (hint.host) {
                 votes[hint.type].add(hint.host);
                 if (hint.year) years.add(hint.year);
             } else labels.add(hint.type);
@@ -1015,6 +1035,12 @@
         }
         if (intent.type && matchesSearchTitle(intent.words, name, year)) {
             return { type: intent.type, reason: 'Type in your Google search' };
+        }
+        if (related.size === 1) {
+            const [type] = related;
+            if (!votes[type === 'movie' ? 'tv' : 'movie'].size && (!intent.type || intent.type === type)) {
+                return { type, reason: 'Matching title and year in a related Google search' };
+            }
         }
         return null;
     }
@@ -1387,6 +1413,7 @@
                 if (googleHints && ((mutation.attributeName === 'href' && (target.matches(RESULT_LABELS)
                     || (wasMedia && target.hasAttribute('aria-label'))
                     || /wikipedia\.org\/wiki\/|tv\.apple\.com\//.test(mutation.oldValue || '')
+                    || /\/search\?.*(?:\(|%28)/.test(mutation.oldValue || '')
                     || target.querySelector('h3, [role="heading"]')))
                     || (mutation.attributeName === 'aria-label' && target.matches(LINK_SELECTOR)))) {
                     googleHints = null;
@@ -1403,8 +1430,9 @@
                 continue;
             }
             const heading = target?.closest?.(HEADING);
+            const anchor = googleHints && target?.closest('a[href]');
             if (googleHints && ((heading?.closest('a[href]') && !heading.closest(LINK_SELECTOR))
-                || (target?.closest('a[href]') && changed.some(node => touchesSelector(node, 'h3, [role="heading"]')))
+                || (anchor && (anchor.matches(RELATED_SEARCH) || changed.some(node => touchesSelector(node, 'h3, [role="heading"]'))))
                 || (hintCards.has(target?.closest(RESULT_CARD)) && (target.closest(SNIPPET)
                     || changed.some(node => touchesSelector(node, SNIPPET))))
                 || changed.some(node => touchesSelector(node, RESULT_HINTS)))) {
