@@ -984,6 +984,102 @@ test('the heat melissa promotes the IMDb title even when the actor appears only 
     assert.match(destination(root.querySelector('.mdblist-btn')), /tt1$/);
 });
 
+const heatQuery = 'https://www.google.com/search?q=the+heat+melissa+imdb';
+const relatedSearch = (label, query = label) =>
+    `<a href="/search?source=related&amp;q=${encodeURIComponent(query).replaceAll('%20', '+')}"><span>${label}</span></a>`;
+
+test('a dated Google suggestion routes The Heat on first render without an IMDb visit', async t => {
+    const stored = [], reads = [];
+    let reply;
+    const h = setup(t, result('The Heat (2013)', 'tt2404463') + '<p>With Melissa McCarthy.</p>'
+        + relatedSearch('The Heat (2013 movie)') + relatedSearch('The Heat 1996 cast'), heatQuery, {
+            getTitleType: () => undefined, rememberTitleType: (...args) => stored.push(args),
+            readLibrary(type) {
+                reads.push(type);
+                return type === 'tv' ? new Promise(resolve => { reply = resolve; }) : { state: 'ready', rows: [] };
+            }
+        });
+    const d = h.w.document, root = shortcut(d);
+    assert.deepEqual(actions(root), ['Add to Radarr']);
+    assert.deepEqual(actions(d), ['Radarr']);
+    assert.match(destination(root.querySelector('.mdblist-btn')), /imdb%3Att2404463$/);
+    await h.settle();
+    assert.deepEqual(reads, ['movie', 'tv']);
+    reply({ state: 'ready', rows: [{ imdbId: 'tt2404463', titleSlug: 'override' }] });
+    await h.settle();
+    assert.deepEqual(actions(root), ['✓ In Sonarr']);
+    assert.deepEqual(stored, []);
+    assert.deepEqual(h.timers, []);
+});
+
+test('a dated Google suggestion requires the same title, year and search destination', async t => {
+    const label = 'The Heat (2013 movie)';
+    const h = setup(t, result('The Heat (2013)') + result('The Heat (1996)', 'tt2') + result('The Heat', 'tt3')
+        + relatedSearch('The Heat: Returns (2013 movie)') + relatedSearch('The Heat (2013 movie) cast')
+        + relatedSearch(label, 'Other (2013 movie)') + relatedSearch(label).replace('/search?', 'https://example.org/search?')
+        + relatedSearch('The Heat (movie)'), heatQuery);
+    const d = h.w.document;
+    await h.settle();
+    const cards = [...d.querySelectorAll('article')];
+    for (const card of cards) assert.deepEqual(actions(card), ['Radarr', 'Sonarr']);
+    d.body.insertAdjacentHTML('beforeend', relatedSearch(label).replace('(2013+movie)', '%282013+movie%29'));
+    await h.settle();
+    assert.deepEqual(actions(cards[0]), ['Radarr']);
+    for (const card of cards.slice(1)) assert.deepEqual(actions(card), ['Radarr', 'Sonarr']);
+    d.body.insertAdjacentHTML('beforeend', relatedSearch('The Heat (2013 TV series)'));
+    await h.settle();
+    assert.deepEqual(actions(cards[0]), ['Radarr', 'Sonarr']);
+});
+
+test('late Google suggestions update the same shortcut and lose their vote when changed or removed', async t => {
+    const h = setup(t, result('The Heat (2013)'), heatQuery);
+    const d = h.w.document, root = shortcut(d);
+    const both = ['Add to Radarr', 'Add to Sonarr'];
+    await h.settle();
+    assert.deepEqual(actions(root), both);
+    d.body.insertAdjacentHTML('beforeend', relatedSearch('The Heat (2013 film)'));
+    await h.settle();
+    const a = d.querySelector('a[href^="/search"]');
+    assert.deepEqual(actions(root), ['Add to Radarr']);
+    a.querySelector('span').firstChild.data = 'The Heat (2013 TV series)';
+    await h.settle();
+    assert.deepEqual(actions(root), both);
+    a.href = '/search?q=The+Heat+(2013+TV+series)';
+    await h.settle();
+    assert.deepEqual(actions(root), ['Add to Sonarr']);
+    a.removeAttribute('href');
+    await h.settle();
+    assert.deepEqual(actions(root), both);
+    a.href = '/search?q=The+Heat+(2013+TV+series)';
+    await h.settle();
+    assert.deepEqual(actions(root), ['Add to Sonarr']);
+    a.remove();
+    await h.settle();
+    assert.equal(shortcut(d), root);
+    assert.deepEqual(actions(root), both);
+    const before = h.scans();
+    d.body.insertAdjacentHTML('beforeend', relatedSearch('The Heat streaming'));
+    await h.settle();
+    assert.equal(h.scans(), before);
+});
+
+test('dated Google suggestions cannot override stronger evidence or invent a missing result', async t => {
+    const suggestion = relatedSearch('The Heat (2013 movie)');
+    const card = result('The Heat (2013)');
+    for (const [html, expected] of [
+        [card + evidence('review.example', 'The Heat - Season 2'), ['Radarr', 'Sonarr']],
+        [card + '<a href="https://en.wikipedia.org/wiki/The_Heat_(2013_TV_series)">The Heat</a>', ['Sonarr']],
+        [result('The Heat (TV Series 2013)'), ['Sonarr']]
+    ]) {
+        const h = setup(t, html + suggestion, heatQuery);
+        await h.settle();
+        assert.deepEqual(actions(h.w.document), expected);
+    }
+    const h = setup(t, suggestion, 'https://www.google.com/search?q=the+heat+2013+movie');
+    await h.settle();
+    assert.equal(shortcut(h.w.document), undefined);
+});
+
 test('an exact IMDb rating label helps only that ID and an exact library record overrides it', async t => {
     let complete;
     const h = setup(t, result('The Heat (2013)', 'tt2404463') + result('The Heat (2000)', 'tt2')
