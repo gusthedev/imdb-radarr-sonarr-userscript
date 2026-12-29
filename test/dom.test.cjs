@@ -1098,6 +1098,66 @@ test('an exact IMDb rating label helps only that ID and an exact library record 
 const evidence = (host, heading, summary = '') =>
     '<article><a href="https://' + host + '/review"><h3>' + heading + '</h3></a><p>' + summary + '</p></article>';
 
+const crowdedResults = Array.from({ length: 200 }, (_, i) => evidence(i + '.example', 'Unrelated ' + i, 'A movie review')).join('');
+
+test('crowded Google results keep late related searches and conflicting labels in sync', async t => {
+    const h = setup(t, result('The Heat (2013)', 'tt2404463') + crowdedResults
+        + relatedSearch('The Heat (2013 movie)'), heatQuery);
+    const d = h.w.document, root = shortcut(d);
+    await h.settle();
+    assert.deepEqual(actions(root), ['Add to Radarr']);
+    assert.deepEqual(actions(d), ['Radarr']);
+    assert.match(destination(root.querySelector('.mdblist-btn')), /imdb%3Att2404463$/);
+    const suggestion = d.querySelector('a[href^="/search"]');
+    suggestion.remove();
+    await h.settle();
+    assert.deepEqual(actions(root), ['Add to Radarr', 'Add to Sonarr']);
+    d.body.insertAdjacentHTML('beforeend', relatedSearch('The Heat (2013 TV series)'));
+    await h.settle();
+    assert.deepEqual(actions(root), ['Add to Sonarr']);
+    d.body.append(suggestion);
+    await h.settle();
+    assert.equal(shortcut(d), root);
+    assert.deepEqual(actions(d), ['Radarr', 'Sonarr']);
+    assert.deepEqual(actions(root), ['Add to Radarr', 'Add to Sonarr']);
+    assert.deepEqual(h.timers, []);
+});
+
+test('crowded Google results do not hide stronger title labels or title-only matches', async t => {
+    const link = '<a href="https://en.wikipedia.org/wiki/The_Heat_(2013_film)">The Heat</a>';
+    const h = setup(t, result('The Heat (2013)') + relatedSearch('The Heat (2013 TV series)')
+        + crowdedResults + link, heatQuery);
+    await h.settle();
+    assert.deepEqual(actions(shortcut(h.w.document)), ['Add to Radarr']);
+    const titleOnly = setup(t, crowdedResults + link, 'https://www.google.com/search?q=the+heat+2013+movie');
+    await titleOnly.settle();
+    assert.deepEqual(actions(shortcut(titleOnly.w.document)), ['Search Radarr']);
+});
+
+test('Google suggestions and provider labels do not compete with review excerpts', async t => {
+    const noise = Array.from({ length: 60 }, (_, i) =>
+        relatedSearch('Unrelated ' + i + ' (examples)') + `<a href="https://en.wikipedia.org/wiki/Page_${i}">Page</a>`).join('');
+    const h = setup(t, noise + result('The Heat (2013)') + relatedSearch('The Heat (2013 film)')
+        + result('A Show (2024)', 'tt2') + evidence('a.example', 'A Show - Season 1')
+        + evidence('b.example', 'A Show - Season 2'), heatQuery);
+    await h.settle();
+    assert.deepEqual(actions(h.w.document), ['Radarr', 'Sonarr']);
+});
+
+test('an IMDb rating below crowded results only affects its own ID, including after a URL change', async t => {
+    const h = setup(t, result('The Heat (2013)', 'tt11') + result('The Heat (1996)', 'tt12') + crowdedResults
+        + '<aside><a href="https://imdb.com/title/tt11/" aria-label="The Heat (film)">6.6</a></aside>', heatQuery);
+    const d = h.w.document;
+    await h.settle();
+    const [first, second] = d.querySelectorAll('article');
+    assert.deepEqual(actions(first), ['Radarr']);
+    assert.deepEqual(actions(second), ['Radarr', 'Sonarr']);
+    d.querySelector('aside a').href = 'https://imdb.com/title/tt12/';
+    await h.settle();
+    assert.deepEqual(actions(first), ['Radarr', 'Sonarr']);
+    assert.deepEqual(actions(second), ['Radarr']);
+});
+
 for (const [first, second, expected] of [
     ['The Heat - movie review', 'A comedy film.', 'Radarr'],
     ['The Heat - Season 1', 'Catch up on episodes.', 'Sonarr']
@@ -1164,13 +1224,18 @@ test('one capped Google evidence scan is shared across ambiguous results, focus 
     await h.settle();
     const d = h.w.document;
     const query = d.querySelectorAll.bind(d);
-    let hintScans = 0, excerpts = 0;
+    let hintScans = 0, excerpts = 0, suggestionReads = 0;
     d.querySelectorAll = selector => {
         if (selector.includes('wikipedia.org/wiki/')) hintScans++;
         return query(selector);
     };
-    d.body.innerHTML = Array.from({ length: 200 }, (_, i) => evidence(i + '.example', 'The Heat', 'Movie review')).join('')
-        + Array.from({ length: 10 }, (_, i) => result('Example ' + i, 'tt' + i)).join('');
+    d.body.innerHTML = crowdedResults + Array.from({ length: 10 }, (_, i) => result('Example ' + i, 'tt' + i)).join('')
+        + Array.from({ length: 100 }, (_, i) => relatedSearch('Unrelated ' + i + ' (examples)')).join('')
+        + relatedSearch('The Heat (2013 movie)');
+    for (const a of d.querySelectorAll('a[href^="/search"]')) {
+        const label = a.textContent;
+        Object.defineProperty(a, 'textContent', { get() { suggestionReads++; return label; } });
+    }
     for (const p of d.querySelectorAll('p')) {
         Object.defineProperty(p, 'textContent', { get() { excerpts++; return 'Movie review'; } });
     }
@@ -1180,6 +1245,7 @@ test('one capped Google evidence scan is shared across ambiguous results, focus 
     await h.settle();
     assert.equal(hintScans, 1);
     assert.equal(excerpts, 40);
+    assert.equal(suggestionReads, 1);
     assert.equal(shortcut(d).querySelector('select').options.length, 10);
 });
 
