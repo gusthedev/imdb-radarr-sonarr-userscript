@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Shared Core)
 // @namespace    shared.imdb.radarr.sonarr
-// @version      5.8.11
+// @version      5.8.12
 // @description  Adds Radarr and Sonarr controls for canonical IMDb, TMDB, and TVDB titles using loader-provided endpoints.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -18,7 +18,7 @@
 (function () {
     'use strict';
 
-    const CORE_VERSION = '5.8.11';
+    const CORE_VERSION = '5.8.12';
     const INSTANCE_KEY = Symbol.for('shared.imdb.radarr.sonarr.instance');
     if (globalThis[INSTANCE_KEY]) return;
 
@@ -952,17 +952,17 @@
     function relatedType(link) {
         if (link.origin !== location.origin || link.pathname !== '/search') return;
         const query = new URLSearchParams(link.search).get('q');
-        if (!query || query.length > 180 || query !== link.textContent.trim()) return;
+        if (!query || query.length > 180) return;
         const parts = query.match(/^(.+?)\s+\(((?:19|20)\d{2}) (movie|film|tv series|tv show|miniseries)\)$/i);
-        if (!parts) return;
+        if (!parts || query !== link.textContent.trim()) return;
         return {
             name: normalizeComparableTitle(parts[1]), year: parts[2],
             type: /^(movie|film)$/i.test(parts[3]) ? 'movie' : 'tv', related: true
         };
     }
 
-    // Read a bounded set of result labels once. Never read the whole page's
-    // innerText or initiate a lookup just to classify a title.
+    // A title label may appear well below the first 40 review headings.
+    // Index one set of results for all ambiguous IMDb controls.
     const RESULT_LABELS = TITLE_HINTS + ', a[href*="imdb.com/title/"][aria-label], ' + RELATED_SEARCH;
     const RESULT_HINTS = RESULT_LABELS + ', a[href] h3, a[href] [role="heading"]';
     const RESULT_CARD = 'article, [data-sokoban-container], .MjjYud, .g';
@@ -970,27 +970,36 @@
     let googleHints, hintCards;
     function resultHints() {
         if (googleHints) return googleHints;
-        const hints = [];
+        const byTitle = new Map(), byId = new Map(), titles = [];
+        function index(map, key, value) {
+            if (!map.has(key)) map.set(key, []);
+            map.get(key).push(value);
+        }
         hintCards = new WeakSet();
-        const results = document.querySelectorAll(RESULT_HINTS);
-        for (let i = 0; i < Math.min(results.length, 40); i++) {
-            const node = results[i];
+        let reviews = 0;
+        for (const node of document.querySelectorAll(RESULT_HINTS)) {
             if (isAnchorNode(node)) {
                 if (node.matches(RELATED_SEARCH)) {
                     const related = relatedType(node);
-                    if (related) hints.push(related);
+                    if (related) index(byTitle, related.name, related);
                 } else if (node.matches(TITLE_HINTS)) {
                     const typed = typedTitle(node);
-                    if (typed) hints.push({ ...typed, name: normalizeComparableTitle(typed.title) });
+                    if (typed) {
+                        typed.name = normalizeComparableTitle(typed.title);
+                        index(byTitle, typed.name, typed);
+                        titles.push(typed);
+                    }
                 } else {
                     const type = titleType(node.getAttribute('aria-label'));
                     const ref = type && extractMediaReference(node);
-                    if (ref?.source === 'imdb') hints.push({ id: ref.id, type });
+                    if (ref?.source === 'imdb') index(byId, ref.id, type);
                 }
                 continue;
             }
+            if (reviews >= 40) continue;
             const link = node.closest('a[href]');
-            if (!link?.hostname || link.matches(LINK_SELECTOR + ', ' + TITLE_HINTS)) continue;
+            if (!link?.hostname || link.matches(LINK_SELECTOR + ', ' + RESULT_LABELS)) continue;
+            reviews++;
             const heading = node.textContent.slice(0, 180);
             const card = link.closest(RESULT_CARD);
             if (card) hintCards.add(card);
@@ -1004,23 +1013,21 @@
                 .replace(/:\s*(?:(?:movie|film|tv series|tv show)(?: reviews?)?|(?:season|episode)s?(?: \d+)?)\s*$/i, '');
             const name = normalizeComparableTitle(title.replace(/^watch\s+/i, ''));
             const year = heading.slice(title.length).match(/\b(?:19|20)\d{2}\b/)?.[0];
-            hints.push({ name, year, type: movie ? 'movie' : 'tv', host: link.hostname.replace(/^www\./, '') });
+            index(byTitle, name, { year, type: movie ? 'movie' : 'tv', host: link.hostname.replace(/^www\./, '') });
         }
-        googleHints = hints;
-        return hints;
+        googleHints = { byTitle, byId, titles };
+        return googleHints;
     }
 
     function googleTypeHint(group) {
         const intent = searchIntent();
         if (!intent?.general) return null;
         const { name, year } = group.searchTitle;
-        const labels = new Set(), related = new Set(), years = new Set(), votes = { movie: new Set(), tv: new Set() };
-        for (const hint of resultHints()) {
-            if (hint.id) {
-                if (hint.id === group.reference.id) labels.add(hint.type);
-                continue;
-            }
-            if (hint.name !== name || (year && hint.year && hint.year !== year)) continue;
+        const { byTitle, byId } = resultHints();
+        const labels = new Set(byId.get(group.reference.id)), related = new Set();
+        const years = new Set(), votes = { movie: new Set(), tv: new Set() };
+        for (const hint of byTitle.get(name) || []) {
+            if (year && hint.year && hint.year !== year) continue;
             if (hint.related) {
                 if (hint.year === year) related.add(hint.type);
             } else if (hint.host) {
@@ -1053,7 +1060,7 @@
 
     function titleSearchCandidate({ type, words, general }) {
         if (!general || !type || !words) return null;
-        const hint = resultHints().find(h => h.title && h.type === type && matchesSearchTitle(words, h.name, h.year));
+        const hint = resultHints().titles.find(h => h.type === type && matchesSearchTitle(words, h.name, h.year));
         if (!hint) return null;
         const title = words === hint.name ? hint.title : `${hint.title} (${hint.year})`;
         const reference = { source: 'search', id: hint.title, type, term: hint.title };
