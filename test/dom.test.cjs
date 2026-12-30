@@ -1487,6 +1487,80 @@ test('an Apple TV heading can confirm the year only when it matches the movie sl
     assert.equal(shortcut(d)?.querySelector('strong').textContent, 'Dune (2021)');
 });
 
+test('plain Apple TV text gains and loses a year-qualified movie shortcut without a new URL', async t => {
+    const h = setup(t, '<a href="https://tv.apple.com/us/movie/dune/umc.cmc.abc">Watch Dune (1984) - Apple TV</a>',
+        'https://www.google.com/search?q=dune+2021+film');
+    const d = h.w.document, link = d.querySelector('a');
+    await h.settle();
+    assert.equal(shortcut(d), undefined);
+    link.firstChild.data = 'Watch Dune (2021) - Apple TV';
+    await h.settle();
+    assert.equal(shortcut(d)?.querySelector('strong').textContent, 'Dune (2021)');
+    assert.deepEqual(actions(shortcut(d)), ['Search Radarr']);
+    assert.equal(destination(shortcut(d).querySelector('.mdblist-btn')), 'https://radarr.example.com/add/new?term=Dune');
+    link.textContent = 'Dune (1984)';
+    await h.settle();
+    assert.equal(shortcut(d), undefined);
+    link.textContent = 'Another Film (2021)';
+    await h.settle();
+    assert.equal(shortcut(d), undefined);
+    link.textContent = 'Dune (2021)';
+    await h.settle();
+    assert.deepEqual(actions(shortcut(d)), ['Search Radarr']);
+    link.firstChild.data = 'Dune';
+    await h.settle();
+    assert.equal(shortcut(d), undefined);
+});
+
+test('nested Apple TV text changes move the series hint between same-name IMDb releases', async t => {
+    const h = setup(t, result('The Bridge (2011)', 'tt11') + result('The Bridge (2021)', 'tt21')
+        + '<a href="https://tv.apple.com/us/show/the-bridge/umc.cmc.123">The Bridge (<span>2011</span>)</a>',
+        'https://www.google.com/search?q=the+bridge+2011');
+    const d = h.w.document, root = shortcut(d);
+    const [first, second] = d.querySelectorAll('article');
+    await h.settle();
+    assert.deepEqual(actions(first), ['Sonarr']);
+    assert.deepEqual(actions(second), ['Radarr', 'Sonarr']);
+    const year = d.querySelector('a span');
+    year.firstChild.data = '2021';
+    await h.settle();
+    assert.deepEqual(actions(first), ['Radarr', 'Sonarr']);
+    assert.deepEqual(actions(second), ['Sonarr']);
+    assert.deepEqual(actions(root), ['Add to Radarr', 'Add to Sonarr']);
+    year.textContent = '2011';
+    await h.settle();
+    assert.equal(shortcut(d), root);
+    assert.deepEqual(actions(root), ['Add to Sonarr']);
+    assert.match(destination(root.querySelector('.mdblist-btn')), /tt11$/);
+    assert.deepEqual(actions(second), ['Radarr', 'Sonarr']);
+});
+
+test('Apple TV label edits are batched and unrelated text does not rescan Google', async t => {
+    const h = setup(t, '<a href="https://tv.apple.com/show/echo/umc.cmc.abc">Echo (2024)</a>'
+        + '<a href="https://tv.apple.com/us/sports">Score</a><a href="https://example.org/">Clock</a>'
+        + '<a href="https://example.org/?url=https://tv.apple.com/show/echo/umc.cmc.abc">Redirect</a>',
+        'https://www.google.com/search?q=echo+2024+series');
+    const d = h.w.document, [title, ...other] = d.querySelectorAll('a');
+    await h.settle();
+    assert.deepEqual(actions(shortcut(d)), ['Search Sonarr']);
+    const before = h.scans();
+    for (const link of other) link.textContent = 'Echo (2025)';
+    await h.settle();
+    assert.equal(h.scans(), before);
+    let scans = 0;
+    const query = d.querySelectorAll.bind(d);
+    d.querySelectorAll = selector => {
+        if (selector.includes('tv.apple.com/')) scans++;
+        return query(selector);
+    };
+    title.textContent = 'Echo';
+    title.textContent = 'Echo (2025)';
+    await h.settle();
+    assert.equal(shortcut(d), undefined);
+    assert.equal(scans, 1);
+    assert.deepEqual(h.timers, []);
+});
+
 test('a four-digit title alone remains a title when a release year is available', async t => {
     const h = setup(t, '<a href="https://en.wikipedia.org/wiki/1917_(2019_film)">1917</a>',
         'https://www.google.com/search?q=1917+film');
