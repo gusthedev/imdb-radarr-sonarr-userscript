@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Smart + Global)
 // @namespace    http://tampermonkey.net/
-// @version      5.8.11
+// @version      5.8.12
 // @updateURL    https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @description  Loads the shared IMDb/TMDB/TVDB-to-Radarr/Sonarr script with private local configuration.
@@ -473,7 +473,7 @@
     }
 
     // Only local Tampermonkey metadata can establish which loader was installed.
-    const LOADER_VERSION = '5.8.11';
+    const LOADER_VERSION = '5.8.12';
     const stable = value => typeof value === 'string' && value.length <= 47
         && /^(?:0|[1-9]\d{0,14})(?:\.(?:0|[1-9]\d{0,14})){2}$/.test(value);
     function release(info) {
@@ -787,9 +787,11 @@
             syncLibraryStatus();
             return false;
         }
+        // Verified revisions already invalidate old results. Reclaim each entry independently.
         for (const type of types) {
-            GM_deleteValue(libraryCacheKey(type));
-            GM_deleteValue(`imdbRs.library.${type}.cache.v1`);
+            for (const key of [libraryCacheKey(type), `imdbRs.library.${type}.cache.v1`]) {
+                try { GM_deleteValue(key); } catch { /* A retained entry cannot block the refresh. */ }
+            }
         }
         syncLibraryStatus();
         return true;
