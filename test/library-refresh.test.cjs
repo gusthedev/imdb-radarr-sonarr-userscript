@@ -8,6 +8,8 @@ const loader = fs.readFileSync(path.join(__dirname, '..', 'imdb-radarr-sonarr-lo
 const services = { movie: 'Radarr', tv: 'Sonarr' };
 const types = Object.keys(services);
 const cacheKey = type => `imdbRs.library.${type}.cache.v2`;
+const legacyKey = type => `imdbRs.library.${type}.cache.v1`;
+const cacheKeys = types.flatMap(type => [cacheKey(type), legacyKey(type)]);
 const rows = (type, id) => [{ id, tmdbId: type === 'movie' ? 77 : 88, titleSlug: `${type}-${id}` }];
 
 // Exercise the real menu, loader, core, and DOM with an explicit response order
@@ -16,7 +18,7 @@ function setup(t, displayed = types, sharedStorage) {
     const html = displayed.map(type => `<article id="${type}"><a href="https://www.themoviedb.org/${type}/${type === 'movie' ? 77 : 88}">${type}</a></article>`).join('');
     const { w, settle } = page(t, html, 'https://catalog.example.org/');
     let now = 1_800_000_000_000;
-    const requests = [], menus = new Map();
+    const requests = [], alerts = [], menus = new Map();
     const storage = sharedStorage || new Map([
         ['imdbRsLoader.sharedCore.source.v2', core],
         ['imdbRsLoader.sharedCore.lastAttempt.v2', now]
@@ -35,9 +37,10 @@ function setup(t, displayed = types, sharedStorage) {
     w.GM_deleteValue = key => storage.delete(key);
     w.GM_registerMenuCommand = (name, callback) => menus.set(name, callback);
     w.GM_xmlhttpRequest = request => requests.push(request);
+    w.alert = message => alerts.push(message);
     w.eval(loader);
     return {
-        w, requests, storage, settle,
+        w, requests, alerts, storage, settle,
         button: type => w.document.querySelector(`#${type} button`),
         pending: type => requests.filter(request => request.url.endsWith(type === 'tv' ? '/series' : '/movie')),
         signal(type, hidden) {
@@ -47,7 +50,6 @@ function setup(t, displayed = types, sharedStorage) {
         },
         configure(...answers) {
             w.prompt = () => answers.shift();
-            w.alert = () => {};
             menus.get('Configure library status')();
         },
         refresh: () => menus.get('Refresh library status')(),
@@ -60,7 +62,60 @@ function respond(request, data) {
     request.onload({ status: 200, responseText: JSON.stringify(data) });
 }
 
+async function matchingPage(t, displayed = types) {
+    const h = setup(t, displayed);
+    await h.settle();
+    for (const type of displayed) respond(h.pending(type)[0], rows(type, 1));
+    await h.settle();
+    return h;
+}
+
+function failDeletes(h, failures) {
+    const attempted = [];
+    h.w.GM_deleteValue = key => {
+        attempted.push(key);
+        if (failures.includes(key)) throw new Error('synthetic private storage error');
+        h.storage.delete(key);
+    };
+    return attempted;
+}
+
 for (const [type, service] of Object.entries(services)) {
+    test(`${service}: a retained cache cannot interrupt a same-address key change or restore stale matches`, async t => {
+        const h = await matchingPage(t, [type]);
+        const peer = setup(t, [type], h.storage);
+        await peer.settle();
+        assert.equal(peer.button(type).textContent, `✓ In ${service}`);
+        const old = h.storage.get(cacheKey(type));
+        h.storage.set(legacyKey(type), old);
+        const attempted = failDeletes(h, [cacheKey(type)]);
+        const answers = types.flatMap(name => [h.storage.get(`imdbRs.library.${name}.url`), name === type ? 'rotated-key' : '']);
+        h.configure(...answers);
+        assert.deepEqual(h.alerts, ['[IMDb to Radarr/Sonarr loader] Library-status settings saved.']);
+        assert.deepEqual(attempted, [cacheKey(type), legacyKey(type)]);
+        assert.equal(h.storage.has(legacyKey(type)), false);
+        assert.equal(h.storage.get(cacheKey(type)), old);
+        const revision = h.storage.get(`imdbRs.library.${type}.revision`);
+        assert.ok(revision && revision !== old.revision);
+        assert.equal(h.button(type).textContent, service, 'the saving tab drops its checkmark immediately');
+        peer.signal(type, true);
+        await h.settle();
+        assert.equal(peer.requests.length, 0, 'hidden tab stays idle');
+        assert.equal(h.requests.length, 2);
+        const fresh = h.pending(type)[1];
+        assert.equal(fresh.headers['X-Api-Key'], 'rotated-key');
+        assert.ok(fresh.url.startsWith(old.baseUrl + '/api/v3/'));
+        respond(fresh, []);
+        await h.settle();
+        peer.focus();
+        await peer.settle();
+        assert.equal(peer.requests.length, 0, 'restored tab uses the replacement snapshot');
+        for (const tab of [h, peer]) assert.match(tab.button(type).title, /Not in library/);
+        const updated = h.storage.get(cacheKey(type));
+        assert.equal(updated.revision, revision);
+        assert.doesNotMatch(JSON.stringify(updated), /rotated-key|local-test-key/);
+    });
+
     test(`${service}: a visible tab picks up a disabled service without another API call`, async t => {
         const page = setup(t, [type]);
         await page.settle();
@@ -241,6 +296,57 @@ test('a backward clock change expires both library snapshots and failure backoff
     respond(h.pending('movie')[2], []);
     await h.settle();
     assert.match(h.button('movie').title, /Not in library/);
+});
+
+test('manual refresh keeps going after independent legacy and current cache deletion failures', async t => {
+    const h = await matchingPage(t);
+    for (const type of types) h.storage.set(legacyKey(type), h.storage.get(cacheKey(type)));
+    const failures = [legacyKey('movie'), cacheKey('tv')];
+    const attempted = failDeletes(h, failures);
+    h.refresh();
+    assert.deepEqual(attempted, cacheKeys);
+    assert.deepEqual(cacheKeys.filter(key => h.storage.has(key)), failures);
+    assert.deepEqual(h.alerts, [], 'manual refresh remains silent');
+    await h.settle();
+    assert.equal(h.requests.length, 4);
+    for (const type of types) {
+        const fresh = h.pending(type)[1];
+        assert.equal(fresh.headers['X-Api-Key'], 'local-test-key');
+        assert.equal(h.button(type).textContent, services[type]);
+        respond(fresh, rows(type, 2));
+    }
+    await h.settle();
+    for (const type of types) {
+        assert.ok(destination(h.button(type)).endsWith('/' + type + '-2'));
+        assert.equal(h.storage.get(cacheKey(type)).revision, h.storage.get(`imdbRs.library.${type}.revision`));
+    }
+});
+
+test('a visible peer rejects undeletable snapshots before the refreshing tab has new results', async t => {
+    const h = await matchingPage(t);
+    const peer = setup(t, types, h.storage);
+    await peer.settle();
+    assert.equal(peer.requests.length, 0);
+    const attempted = failDeletes(h, cacheKeys);
+    h.refresh();
+    assert.deepEqual(attempted, cacheKeys);
+    await h.settle();
+    peer.advance(1);
+    for (const type of types) peer.signal(type, false);
+    await peer.settle();
+    assert.equal(peer.requests.length, 2);
+    for (const type of types) {
+        assert.equal(peer.button(type).textContent, services[type]);
+        respond(peer.pending(type)[0], []);
+    }
+    await peer.settle();
+    h.advance(2); // The original request finishes after the peer wrote its result.
+    for (const type of types) respond(h.pending(type)[1], rows(type, 1));
+    await h.settle();
+    for (const type of types) {
+        assert.match(peer.button(type).title, /Not in library/);
+        assert.match(h.button(type).title, /Not in library/, 'the later lookup wins in both tabs');
+    }
 });
 
 test('one menu refresh updates both services and clears successful cached status', async t => {
