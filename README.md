@@ -16,7 +16,7 @@ The loader and shared core are public. Each browser keeps its service addresses,
 
 For a local copy that uses the same name and namespace, confirm that Tampermonkey offers an update. Existing library URLs are used once as defaults if both are present. If your add-screen URLs differ, set them in **Configure Radarr and Sonarr**. Move custom metadata exclusions into **User excludes** and API permissions into **User domain whitelist** before switching. Older example copies with a different identity have separate storage.
 
-Loader 5.8.10 normally stores one shared core and starts it immediately. When an update is pending, the loader temporarily keeps the last working version, even if several downloads arrive before reload. The next page load tries the update and removes the spare on successful startup. If startup fails, the previous core can still start offline. After that first successful start, a later failure requires a fresh download.
+Loader 5.8.11 normally stores one shared core and starts it immediately. When an update is pending, the loader temporarily keeps the last working version, even if several downloads arrive before reload. The next page load tries the update and removes the spare on successful startup. If startup fails, the previous core can still start offline. After that first successful start, a later failure requires a fresh download.
 
 Background core checks use conditional requests at most once an hour while the core is running. Tampermonkey menu commands can bypass caches for an update check, show the active, cached and temporary rollback versions, and choose how ambiguous IMDb links behave. This makes the GitHub repository a trusted code source, so review repository changes and protect the GitHub account with strong authentication.
 
@@ -56,6 +56,8 @@ The new loader remembers up to 500 confirmed IMDb IDs, their type and a timestam
 - `excludedDomains` skips the listed domains and their subdomains.
 
 No API keys are needed for add-screen buttons. For optional library status, use **Configure library status** in the Tampermonkey menu. Allow only your own API hosts when prompted, or add them to this script’s **User domain whitelist**. With loader 1.7.0 or later, the same setup is available under **…** on a trusted local page served from a loopback address that contains a title link. Use addresses reachable from the browser’s computer. Keep real URLs and keys out of this repository.
+
+Loader 5.8.11 writes library settings individually and reads each value back before reporting success. This avoids silent batch failures on iOS. Existing connections need no changes. If an earlier save left a service unconfigured, reopen **Configure library status** after updating and reloading the tab. Enter missing keys only. Leave a key blank to keep it when the prompt offers that option.
 
 Library checks use GET only, coalesce concurrent requests, cache compact results for five minutes, and back off for one minute after failures. Exact IMDb/TMDB/TVDB IDs can show “In Radarr/Sonarr” and open the existing title. Slug-only references and offline/login responses never claim a title is absent. **Refresh library status** clears cached results and failure backoff, starts fresh requests for displayed services, and ignores older pending responses. API keys stay in private Tampermonkey storage; the core receives only compact library metadata.
 

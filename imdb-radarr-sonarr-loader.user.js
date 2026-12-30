@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Smart + Global)
 // @namespace    http://tampermonkey.net/
-// @version      5.8.10
+// @version      5.8.11
 // @updateURL    https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @description  Loads the shared IMDb/TMDB/TVDB-to-Radarr/Sonarr script with private local configuration.
@@ -15,7 +15,6 @@
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
-// @grant        GM_setValues
 // @grant        GM_addValueChangeListener
 // @grant        GM_getValue
 // @grant        GM_deleteValue
@@ -474,7 +473,7 @@
     }
 
     // Only local Tampermonkey metadata can establish which loader was installed.
-    const LOADER_VERSION = '5.8.10';
+    const LOADER_VERSION = '5.8.11';
     const stable = value => typeof value === 'string' && value.length <= 47
         && /^(?:0|[1-9]\d{0,14})(?:\.(?:0|[1-9]\d{0,14})){2}$/.test(value);
     function release(info) {
@@ -743,26 +742,57 @@
         }
     }
 
+    // Some iOS managers expose GM_setValues but silently drop the entire batch.
+    // Verify each write, including the key clear before switching API hosts.
     function invalidateLibrary(types, settings = {}) {
-        // A distinct token also covers same-URL key rotations and back-to-back refreshes.
-        for (const type of types) {
-            settings[`imdbRs.library.${type}.revision`] = Date.now() + '-' + Math.random();
+        const undo = [];
+        function write(key, value, guard) {
+            if (guard && !guard()) throw new Error('Connection changed');
+            const before = GM_getValue(key, null);
+            if (before === value) return;
+            undo.push({ key, before, value, guard });
+            GM_setValue(key, value);
+            if (GM_getValue(key, null) !== value) throw new Error('Storage mismatch');
         }
-        if (typeof GM_setValues === 'function') {
-            GM_setValues(settings);
-        } else {
-            // Earlier managers lack batch writes. Clear the key before changing its host.
+        try {
             for (const type of types) {
                 const prefix = `imdbRs.library.${type}`;
-                if (Object.hasOwn(settings, prefix + '.url')) GM_setValue(prefix + '.key', '');
+                if (!Object.hasOwn(settings, prefix + '.url')) continue;
+                const url = settings[prefix + '.url'];
+                const host = () => GM_getValue(prefix + '.url', '');
+                const previous = host();
+                if (url !== previous) {
+                    const hasNoKey = () => !GM_getValue(prefix + '.key', '');
+                    if (!hasNoKey()) write(prefix + '.key', '', () => host() === previous);
+                    if (host() !== previous) throw new Error('Connection changed');
+                    write(prefix + '.url', url, hasNoKey);
+                }
+                write(prefix + '.key', settings[prefix + '.key'], () => host() === url);
             }
-            for (const [key, value] of Object.entries(settings)) GM_setValue(key, value);
+            // Publish revisions last so listeners see the complete connections.
+            for (const type of types) write(`imdbRs.library.${type}.revision`, Date.now() + '-' + Math.random());
+        } catch {
+            // Reverse the same safe order. Stop if another tab intervened or storage is still failing.
+            try {
+                for (const { key, before, value, guard } of undo.reverse()) {
+                    const current = GM_getValue(key, null);
+                    if (current === before) continue;
+                    if (current !== value || (guard && !guard())) break;
+                    if (before === null) GM_deleteValue(key);
+                    else GM_setValue(key, before);
+                    if (GM_getValue(key, null) !== before) break;
+                }
+            } catch { /* Never include storage errors or credentials in the alert. */ }
+            notifyManual('Could not verify the library save. Check your settings in Tampermonkey and try again.');
+            syncLibraryStatus();
+            return false;
         }
         for (const type of types) {
             GM_deleteValue(libraryCacheKey(type));
             GM_deleteValue(`imdbRs.library.${type}.cache.v1`);
         }
         syncLibraryStatus();
+        return true;
     }
 
     function configureLibrary() {
@@ -792,7 +822,7 @@
         for (const [type, state] of original) {
             if (!isCurrent(type, state)) return notifyManual('Library settings changed in another tab. Nothing saved. Try again.');
         }
-        if (changed.length) invalidateLibrary(changed, settings);
+        if (changed.length && !invalidateLibrary(changed, settings)) return;
         notifyManual('Library-status settings saved.');
     }
     GM_registerMenuCommand('Configure library status', configureLibrary);

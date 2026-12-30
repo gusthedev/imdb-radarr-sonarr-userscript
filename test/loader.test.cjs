@@ -792,6 +792,73 @@ test('type memory evicts the oldest ID when full', () => {
     assert.equal(Object.keys(h.storage.get(key)).length, 500);
 });
 
+test('iOS: both library connections survive a fresh tab when batch writes silently do nothing', async () => {
+    const h = cachedPage(core('5.8.13'));
+    h.context.GM_setValues = () => {};
+    h.answer('Configure library status', profile.radarrBaseUrl, 'movie-key', profile.sonarrBaseUrl, 'tv-key');
+    assert.match(h.alerts.at(-1), /settings saved/);
+    const fresh = runLoader({ storage: new Map(h.storage) });
+    for (const [type, base, endpoint] of [['movie', profile.radarrBaseUrl, 'movie'], ['tv', profile.sonarrBaseUrl, 'series']]) {
+        const result = fresh.context.IMDB_RS_CONFIG.readLibrary(type);
+        const request = fresh.requests.at(-1);
+        assert.equal(request?.url, base + '/api/v3/' + endpoint);
+        assert.equal(request.headers['X-Api-Key'], type + '-key');
+        request.onload({ status: 200, responseText: '[]' });
+        assert.equal((await result).state, 'ready');
+    }
+});
+
+test('refresh works without a functional batch API and never rewrites credentials', () => {
+    const { other: h, storage } = libraryTabs();
+    h.context.GM_setValues = () => { throw new Error('unsupported'); };
+    const writes = [];
+    h.context.GM_setValue = (key, value) => { writes.push(key); storage.set(key, value); };
+    h.menus.get('Refresh library status')();
+    assert.deepEqual(writes, ['imdbRs.library.movie.revision', 'imdbRs.library.tv.revision']);
+    assert.equal(storage.get('imdbRs.library.movie.key'), 'old-key');
+});
+
+for (const failure of ['clear', 'url', 'key', 'revision']) {
+    test('failed library ' + failure + ' write keeps the old connections and reports no secrets', () => {
+        const { other: h, storage, url } = libraryTabs();
+        const replacement = 'https://replacement.example.com';
+        const prefix = 'imdbRs.library.tv.';
+        storage.set(prefix + 'url', profile.sonarrBaseUrl);
+        storage.set(prefix + 'key', 'previous-key');
+        storage.set(prefix + 'cache.v2', { rows: [] });
+        const before = new Map(storage);
+        const mismatches = [];
+        h.context.GM_setValue = (key, value) => {
+            if (failure === 'clear' && key === prefix + 'key' && !value) return;
+            if (failure === 'url' && key === prefix + 'url') return;
+            if (failure === 'key' && value === 'replacement-key') throw new Error(value);
+            if (failure === 'revision' && key === prefix + 'revision') return;
+            storage.set(key, value);
+            const host = storage.get(prefix + 'url');
+            const secret = storage.get(prefix + 'key');
+            if (secret && host !== (secret === 'previous-key' ? profile.sonarrBaseUrl : replacement)) mismatches.push(key);
+        };
+        h.answer('Configure library status', url, 'rotated-key', replacement, 'replacement-key');
+        assert.match(h.alerts.at(-1), /could not .*sav/i);
+        assert.doesNotMatch(h.alerts.at(-1), /example|previous-key|replacement-key|rotated-key|settings saved/i);
+        assert.deepEqual(mismatches, []);
+        assert.deepEqual(storage, before);
+    });
+}
+
+test('a concurrent host change cannot inherit a key during save or recovery', () => {
+    const { other: h, storage, configure } = libraryTabs();
+    const prefix = 'imdbRs.library.movie.';
+    h.context.GM_setValue = (key, value) => {
+        storage.set(key, value);
+        if (key === prefix + 'key' && !value) storage.set(prefix + 'url', 'https://another.example.com');
+    };
+    configure('https://new.example.com', 'new-key');
+    assert.match(h.alerts.at(-1), /could not .*sav/i);
+    assert.equal(storage.get(prefix + 'url'), 'https://another.example.com');
+    assert.equal(storage.get(prefix + 'key'), '');
+});
+
 test('configuring two services is atomic and never reuses a key at a new address', () => {
     const url = profile.radarrBaseUrl;
     const urlKey = 'imdbRs.library.movie.url', secretKey = 'imdbRs.library.movie.key';
