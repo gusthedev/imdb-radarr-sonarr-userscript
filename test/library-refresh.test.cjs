@@ -30,9 +30,6 @@ function setup(t, displayed = types, sharedStorage) {
     w.Date.now = () => now;
     w.GM_getValue = (key, fallback) => storage.has(key) ? storage.get(key) : fallback;
     w.GM_setValue = (key, value) => storage.set(key, value);
-    w.GM_setValues = values => {
-        for (const [key, value] of Object.entries(values)) storage.set(key, value);
-    };
     const listeners = new Map();
     w.GM_addValueChangeListener = (key, callback) => listeners.set(key, callback);
     w.GM_deleteValue = key => storage.delete(key);
