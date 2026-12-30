@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Shared Core)
 // @namespace    shared.imdb.radarr.sonarr
-// @version      5.8.12
+// @version      5.8.13
 // @description  Adds Radarr and Sonarr controls for canonical IMDb, TMDB, and TVDB titles using loader-provided endpoints.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -18,7 +18,7 @@
 (function () {
     'use strict';
 
-    const CORE_VERSION = '5.8.12';
+    const CORE_VERSION = '5.8.13';
     const INSTANCE_KEY = Symbol.for('shared.imdb.radarr.sonarr.instance');
     if (globalThis[INSTANCE_KEY]) return;
 
@@ -971,6 +971,8 @@
     function resultHints() {
         if (googleHints) return googleHints;
         const byTitle = new Map(), byId = new Map(), titles = [];
+        // These links can gain or lose a year through text edits alone.
+        const textLabels = new WeakSet();
         function index(map, key, value) {
             if (!map.has(key)) map.set(key, []);
             map.get(key).push(value);
@@ -980,11 +982,13 @@
         for (const node of document.querySelectorAll(RESULT_HINTS)) {
             if (isAnchorNode(node)) {
                 if (node.matches(RELATED_SEARCH)) {
+                    textLabels.add(node);
                     const related = relatedType(node);
                     if (related) index(byTitle, related.name, related);
                 } else if (node.matches(TITLE_HINTS)) {
                     const typed = typedTitle(node);
                     if (typed) {
+                        if (node.hostname === 'tv.apple.com') textLabels.add(node);
                         typed.name = normalizeComparableTitle(typed.title);
                         index(byTitle, typed.name, typed);
                         titles.push(typed);
@@ -1015,7 +1019,7 @@
             const year = heading.slice(title.length).match(/\b(?:19|20)\d{2}\b/)?.[0];
             index(byTitle, name, { year, type: movie ? 'movie' : 'tv', host: link.hostname.replace(/^www\./, '') });
         }
-        googleHints = { byTitle, byId, titles };
+        googleHints = { byTitle, byId, titles, textLabels };
         return googleHints;
     }
 
@@ -1439,7 +1443,7 @@
             const heading = target?.closest?.(HEADING);
             const anchor = googleHints && target?.closest('a[href]');
             if (googleHints && ((heading?.closest('a[href]') && !heading.closest(LINK_SELECTOR))
-                || (anchor && (anchor.matches(RELATED_SEARCH) || changed.some(node => touchesSelector(node, 'h3, [role="heading"]'))))
+                || (anchor && (googleHints.textLabels.has(anchor) || changed.some(node => touchesSelector(node, 'h3, [role="heading"]'))))
                 || (hintCards.has(target?.closest(RESULT_CARD)) && (target.closest(SNIPPET)
                     || changed.some(node => touchesSelector(node, SNIPPET))))
                 || changed.some(node => touchesSelector(node, RESULT_HINTS)))) {
