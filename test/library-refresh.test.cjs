@@ -298,6 +298,48 @@ test('a backward clock change expires both library snapshots and failure backoff
     assert.match(h.button('movie').title, /Not in library/);
 });
 
+test('both libraries recover from undeletable stale entries and failed replacement writes', async t => {
+    const h = await matchingPage(t);
+    const attempted = failDeletes(h, cacheKeys);
+    const save = h.w.GM_setValue;
+    h.w.GM_setValue = (key, value) => {
+        if (key === cacheKey('movie')) throw new Error('synthetic cache failure');
+        if (key !== cacheKey('tv')) save(key, value);
+    };
+    h.refresh();
+    await h.settle();
+    assert.deepEqual(attempted, cacheKeys);
+    for (const type of types) respond(h.pending(type)[1], rows(type, 2));
+    await h.settle();
+    for (const type of types) {
+        assert.equal(h.storage.get(cacheKey(type)).rows[0].id, 1, 'old revision remains in storage');
+        assert.equal(h.button(type).textContent, '✓ In ' + services[type]);
+        assert.ok(destination(h.button(type)).endsWith('/' + type + '-2'));
+    }
+    // A server switch redraws both controls. The unchanged library can reuse its local result.
+    const replacement = 'https://replacement.invalid/app';
+    h.configure(replacement, 'new-key', h.storage.get('imdbRs.library.tv.url'), '');
+    await h.settle();
+    assert.equal(h.pending('tv').length, 2);
+    assert.ok(destination(h.button('tv')).endsWith('/tv-2'));
+    assert.equal(h.button('movie').textContent, 'Radarr');
+    const request = h.pending('movie')[2];
+    assert.equal(request.url, replacement + '/api/v3/movie');
+    assert.equal(request.headers['X-Api-Key'], 'new-key');
+    respond(request, []);
+    await h.settle();
+    assert.match(h.button('movie').title, /Not in library/);
+    h.w.GM_setValue = save;
+    h.refresh();
+    await h.settle();
+    for (const type of types) respond(h.pending(type).at(-1), rows(type, 3));
+    await h.settle();
+    const peer = setup(t, types, h.storage);
+    await peer.settle();
+    assert.equal(peer.requests.length, 0);
+    for (const type of types) assert.ok(destination(peer.button(type)).endsWith('/' + type + '-3'));
+});
+
 test('manual refresh keeps going after independent legacy and current cache deletion failures', async t => {
     const h = await matchingPage(t);
     for (const type of types) h.storage.set(legacyKey(type), h.storage.get(cacheKey(type)));
