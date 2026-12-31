@@ -370,6 +370,66 @@ test('overlapping library reads across tabs preserve the later request regardles
     }
 });
 
+function interceptCacheWrites(page, cacheKey, onWrite) {
+    const save = page.context.GM_setValue;
+    page.context.GM_setValue = (key, value) => key === cacheKey ? onWrite(value) : save(key, value);
+    return () => { page.context.GM_setValue = save; };
+}
+
+test('cache access failures preserve valid empty results but never mask an invalid response after expiry', async () => {
+    const { tab, read, reply, cacheKey } = libraryTabs('tv');
+    const page = tab();
+    let now = Date.now();
+    page.context.Date = { now: () => now };
+    const get = page.context.GM_getValue;
+    page.context.GM_getValue = (key, fallback) => {
+        if (key === cacheKey) throw new Error('cache unavailable');
+        return get(key, fallback);
+    };
+    interceptCacheWrites(page, cacheKey, () => { throw new Error('cache unavailable'); });
+    const first = read(page);
+    page.requests[0].onload({ status: 200, responseText: '[]' });
+    assert.equal((await first).state, 'ready');
+    const empty = read(page);
+    assert.equal(page.requests.length, 1);
+    assert.equal((await empty).rows.length, 0);
+    now += 300_000;
+    const retry = read(page);
+    page.requests[1].onload({ status: 200, responseText: '[{"id":1},null]' });
+    assert.equal((await retry).state, 'unavailable');
+    now += 59_999;
+    assert.equal((await read(page)).state, 'unavailable');
+    assert.equal(page.requests.length, 2);
+    now++;
+    const recovered = read(page);
+    reply(page.requests[2], 3);
+    assert.equal((await recovered).rows[0].id, 3);
+});
+
+test('a later shared lookup supersedes a local result, but an older late response cannot', async () => {
+    const { tab, read, reply, cacheKey } = libraryTabs();
+    const earlier = tab(), local = tab(), later = tab();
+    let now = Date.now();
+    earlier.context.Date = local.context.Date = later.context.Date = { now: () => now };
+    interceptCacheWrites(local, cacheKey, () => {});
+    const old = read(earlier);
+    now++;
+    const pending = read(local);
+    now++;
+    const fresh = read(later);
+    reply(local.requests[0], 2);
+    assert.equal((await pending).rows[0].id, 2);
+    now++;
+    reply(earlier.requests[0], 1);
+    await old;
+    assert.equal((await read(local)).rows[0].id, 2);
+    now++;
+    reply(later.requests[0], 3);
+    await fresh;
+    assert.equal((await read(local)).rows[0].id, 3);
+    assert.equal(local.requests.length, 1);
+});
+
 test('manual refresh replaces pending loader reads and prevents stale cache writes', async () => {
     const { tab, read, reply, cacheKey } = libraryTabs();
     const h = tab();
@@ -405,6 +465,87 @@ function libraryTabs(type = 'movie') {
 }
 
 for (const type of ['movie', 'tv']) {
+    for (const mode of ['throw', 'drop']) {
+        test(`${type}: ${mode} during cache write keeps a validated result for five minutes and retries on expiry`, async () => {
+            const { tab, read, reply, storage, cacheKey } = libraryTabs(type);
+            const page = tab();
+            let now = Date.now(), writes = 0;
+            page.context.Date = { now: () => now };
+            const restore = interceptCacheWrites(page, cacheKey, () => {
+                writes++;
+                if (mode === 'throw') throw new Error('private storage error');
+            });
+            const first = read(page);
+            assert.equal(read(page), first, 'concurrent readers share one request');
+            page.requests[0].onload({ status: 200, responseText: JSON.stringify([
+                { id: 7, imdbId: 'tt1234567', path: '/private', apiKey: 'secret' }
+            ]) });
+            const result = await first;
+            assert.equal(result.state, 'ready');
+            assert.equal(result.rows[0].imdbId, 'tt1234567');
+            assert.doesNotMatch(JSON.stringify(result), /private|secret|old-key|example\.com/);
+            assert.equal(storage.has(cacheKey), false);
+            assert.equal(page.timers.size, 0);
+            assert.deepEqual(page.alerts, []);
+            restore();
+            now += 299_999;
+            const cached = read(page);
+            assert.equal(page.requests.length, 1, 'no second request before expiry');
+            assert.equal((await cached).at, result.at);
+            assert.equal((await read(page)).rows[0].id, 7);
+            assert.equal(writes, 1);
+            assert.equal(storage.has(cacheKey), false, 'reads do not retry persistence');
+            now++;
+            const retry = read(page);
+            assert.equal(read(page), retry);
+            assert.equal(page.requests.length, 2);
+            reply(page.requests[1], 8);
+            assert.equal((await retry).rows[0].id, 8);
+            assert.equal(storage.get(cacheKey).rows[0].id, 8);
+            const peer = tab();
+            peer.context.Date = page.context.Date;
+            assert.equal((await read(peer)).rows[0].id, 8);
+            assert.equal(peer.requests.length, 0);
+        });
+    }
+
+    test(`${type}: an unsaved result cannot survive key rotation, manual refresh or disabling the service`, async () => {
+        const { tab, other, url, read, reply, configure, cacheKey } = libraryTabs(type);
+        const page = tab();
+        interceptCacheWrites(page, cacheKey, () => {});
+        const original = read(page);
+        reply(page.requests[0], 1);
+        assert.equal((await original).state, 'ready');
+        assert.equal((await read(page)).rows[0].id, 1);
+        configure(url, 'replacement-key');
+        const rotated = read(page);
+        assert.equal(page.requests[1].headers['X-Api-Key'], 'replacement-key');
+        reply(page.requests[1], 2);
+        assert.equal((await rotated).rows[0].id, 2);
+        other.menus.get('Refresh library status')();
+        const refreshed = read(page);
+        assert.equal(page.requests.length, 3);
+        reply(page.requests[2], 3);
+        assert.equal((await refreshed).rows[0].id, 3);
+        configure('');
+        assert.equal((await read(page)).state, 'unconfigured');
+        assert.equal(page.requests.length, 3);
+    });
+
+    test(`${type}: a connection changed during a dropped cache write cannot publish the old result`, async () => {
+        const { tab, url, read, reply, configure, cacheKey } = libraryTabs(type);
+        const page = tab();
+        const restore = interceptCacheWrites(page, cacheKey, () => configure(url, 'replacement-key'));
+        const old = read(page);
+        reply(page.requests[0], 1);
+        assert.equal((await old).state, 'unavailable');
+        restore();
+        const next = read(page);
+        assert.equal(page.requests[1].headers['X-Api-Key'], 'replacement-key');
+        reply(page.requests[1], 2);
+        assert.equal((await next).rows[0].id, 2);
+    });
+
     test(type + ': disabling status in another tab blocks old reads and late cache writes', async () => {
         const { tab, read, configure, storage, cacheKey, reply } = libraryTabs(type);
         const page = tab();

@@ -16,7 +16,7 @@ The loader and shared core are public. Each browser keeps its service addresses,
 
 For a local copy that uses the same name and namespace, confirm that Tampermonkey offers an update. Existing library URLs are used once as defaults if both are present. If your add-screen URLs differ, set them in **Configure Radarr and Sonarr**. Move custom metadata exclusions into **User excludes** and API permissions into **User domain whitelist** before switching. Older example copies with a different identity have separate storage.
 
-Loader 5.8.12 normally stores one shared core and starts it immediately. When an update is pending, the loader temporarily keeps the last working version, even if several downloads arrive before reload. The next page load tries the update and removes the spare on successful startup. If startup fails, the previous core can still start offline. After that first successful start, a later failure requires a fresh download.
+Loader 5.8.13 normally stores one shared core and starts it immediately. When an update is pending, the loader temporarily keeps the last working version, even if several downloads arrive before reload. The next page load tries the update and removes the spare on successful startup. If startup fails, the previous core can still start offline. After that first successful start, a later failure requires a fresh download.
 
 Background core checks use conditional requests at most once an hour while the core is running. Tampermonkey menu commands can bypass caches for an update check, show the active, cached and temporary rollback versions, and choose how ambiguous IMDb links behave. This makes the GitHub repository a trusted code source, so review repository changes and protect the GitHub account with strong authentication.
 
@@ -61,7 +61,9 @@ Since 5.8.11, the loader writes library settings individually and reads each val
 
 Library checks use GET only, coalesce concurrent requests, cache compact results for five minutes, and back off for one minute after failures. Exact IMDb/TMDB/TVDB IDs can show “In Radarr/Sonarr” and open the existing title. Slug-only references and offline/login responses never claim a title is absent. **Refresh library status** invalidates cached results, resets failure backoff, starts fresh requests for displayed services, and ignores older pending responses. API keys stay in private Tampermonkey storage. The core receives only compact library metadata.
 
-In loader 5.8.12, a failed cache deletion no longer interrupts a verified save or refresh. Each affected library gets a new revision before cleanup. If Tampermonkey retains an old entry, updated tabs ignore it and the next successful lookup replaces the current cache.
+In loader 5.8.13, a valid library response still updates the buttons if Tampermonkey cannot save the cache or silently drops a write. The tab can reuse the same compact rows for up to five minutes. A newer shared result takes precedence. Another tab may need its own lookup until storage works again. The next lookup after expiry or a manual refresh tries to save normally.
+
+Changing a connection or refreshing status invalidates both saved and in-memory results for that library. Each affected library gets a new revision before cleanup, so a failed deletion cannot interrupt a verified save or revive old results.
 
 After updating the loader, reload any tabs you had open before the update. Older code can keep using its original connection until reloaded. The new loader uses a separate cache, so those tabs cannot overwrite a fresh result. Changing library settings or refreshing status invalidates pending reads across updated tabs in the same browser profile. Visible tabs can pick up the change immediately. Background tabs check when you return. No polling is required.
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Smart + Global)
 // @namespace    http://tampermonkey.net/
-// @version      5.8.12
+// @version      5.8.13
 // @updateURL    https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @description  Loads the shared IMDb/TMDB/TVDB-to-Radarr/Sonarr script with private local configuration.
@@ -135,10 +135,16 @@
         if (!connection.baseUrl || !connection.apiKey) return Promise.resolve({ state: 'unconfigured' });
         if (connection.request) return connection.request;
         const cacheKey = libraryCacheKey(type);
+        const fresh = (entry, now) => entry?.revision === connection.revision && entry.baseUrl === connection.baseUrl
+            && Array.isArray(entry.rows) && entry.at <= now && now - entry.at < LIBRARY_TTL;
         function freshCache(now) {
-            const cached = GM_getValue(cacheKey, null);
-            if (cached?.revision === connection.revision && cached.baseUrl === connection.baseUrl && Array.isArray(cached.rows)
-                && cached.at <= now && now - cached.at < LIBRARY_TTL) return cached;
+            let shared;
+            try { shared = GM_getValue(cacheKey, null); } catch { /* Cache storage is optional. */ }
+            const local = connection.snapshot;
+            const sharedFresh = fresh(shared, now);
+            if (fresh(local, now) && (!sharedFresh || local.startedAt > (shared.startedAt ?? shared.at))) return local;
+            delete connection.snapshot;
+            if (sharedFresh) return shared;
         }
         const ready = ({ rows, at }) => ({ state: 'ready', rows, at });
         const startedAt = Date.now();
@@ -199,9 +205,13 @@
                             const latest = freshCache(at);
                             if (latest && (latest.startedAt ?? latest.at) >= startedAt) return finish(ready(latest));
                             const { baseUrl, revision } = connection;
-                            GM_setValue(cacheKey, { baseUrl, revision, startedAt, at, rows });
+                            const snapshot = { baseUrl, revision, startedAt, at, rows };
+                            try { GM_setValue(cacheKey, snapshot); } catch { /* Keep the validated result in this tab. */ }
+                            if (!current()) return finish({ state: 'unavailable' });
+                            // Writes can silently disappear. Reuse the same rows without a second full storage read.
+                            connection.snapshot = snapshot;
                             delete connection.failedAt;
-                            finish(ready({ rows, at }));
+                            finish(ready(snapshot));
                         } catch { fail(); }
                     },
                     onerror: fail, ontimeout: fail, onabort: fail
@@ -473,7 +483,7 @@
     }
 
     // Only local Tampermonkey metadata can establish which loader was installed.
-    const LOADER_VERSION = '5.8.12';
+    const LOADER_VERSION = '5.8.13';
     const stable = value => typeof value === 'string' && value.length <= 47
         && /^(?:0|[1-9]\d{0,14})(?:\.(?:0|[1-9]\d{0,14})){2}$/.test(value);
     function release(info) {
