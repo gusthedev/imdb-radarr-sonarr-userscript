@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb to Radarr/Sonarr (Smart + Global)
 // @namespace    http://tampermonkey.net/
-// @version      5.8.13
+// @version      5.8.14
 // @updateURL    https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js
 // @description  Loads the shared IMDb/TMDB/TVDB-to-Radarr/Sonarr script with private local configuration.
@@ -48,8 +48,16 @@
     // Older installations may already have both destinations in library settings.
     const radarrBaseUrl = serviceUrl(savedProfile?.radarrBaseUrl || GM_getValue('imdbRs.library.movie.url', ''));
     const sonarrBaseUrl = serviceUrl(savedProfile?.sonarrBaseUrl || GM_getValue('imdbRs.library.tv.url', ''));
+    // Compare the three settings by value, independent of storage property order.
+    function addressSnapshot(profile) {
+        return profile && JSON.stringify([profile.radarrBaseUrl, profile.sonarrBaseUrl, profile.excludedDomains]);
+    }
+
     GM_registerMenuCommand('Configure Radarr and Sonarr', () => {
-        const original = GM_getValue(PROFILE_KEY, null);
+        let original;
+        try { original = GM_getValue(PROFILE_KEY, null); }
+        catch { return notifyManual('Could not read the saved addresses. Nothing saved. Try again.'); }
+        const before = addressSnapshot(original);
         const next = {};
         for (const [name, current] of [['Radarr', original?.radarrBaseUrl || radarrBaseUrl],
             ['Sonarr', original?.sonarrBaseUrl || sonarrBaseUrl]]) {
@@ -66,10 +74,18 @@
         if (next.excludedDomains.some(d => !/^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/.test(d))) {
             return notifyManual('Enter domain names without URLs or wildcards. Nothing saved.');
         }
-        if (JSON.stringify(original) !== JSON.stringify(GM_getValue(PROFILE_KEY, null))) {
-            return notifyManual('Addresses changed in another tab. Nothing saved. Try again.');
+        const expected = addressSnapshot(next);
+        let verified = false;
+        try {
+            if (before !== addressSnapshot(GM_getValue(PROFILE_KEY, null))) {
+                return notifyManual('Addresses changed in another tab. Nothing saved. Try again.');
+            }
+            GM_setValue(PROFILE_KEY, next);
+            verified = expected === addressSnapshot(GM_getValue(PROFILE_KEY, null));
+        } catch { /* The write may have committed. Never roll back over a concurrent edit. */ }
+        if (!verified) {
+            return notifyManual('Could not verify the address save. Reopen Configure Radarr and Sonarr to check both addresses and skipped domains.');
         }
-        GM_setValue(PROFILE_KEY, next);
         notifyManual('Addresses saved. Reload the page. Optional library connections are managed separately.');
     });
     if (!radarrBaseUrl || !sonarrBaseUrl) return;
@@ -483,7 +499,7 @@
     }
 
     // Only local Tampermonkey metadata can establish which loader was installed.
-    const LOADER_VERSION = '5.8.13';
+    const LOADER_VERSION = '5.8.14';
     const stable = value => typeof value === 'string' && value.length <= 47
         && /^(?:0|[1-9]\d{0,14})(?:\.(?:0|[1-9]\d{0,14})){2}$/.test(value);
     function release(info) {

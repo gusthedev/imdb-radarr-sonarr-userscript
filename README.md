@@ -11,12 +11,14 @@ The loader and shared core are public. Each browser keeps its service addresses,
 ## Installation
 
 1. [Install the loader](https://raw.githubusercontent.com/gusthedev/imdb-radarr-sonarr-userscript/main/imdb-radarr-sonarr-loader.user.js) in Tampermonkey in Safari or Chrome. Keep only one enabled copy.
-2. Open a normal page such as Google. In Tampermonkey’s script menu, choose **Configure Radarr and Sonarr**. Enter both base URLs and any domains to skip, then reload. No API keys are required for add buttons.
+2. Open a normal page such as Google. In Tampermonkey’s script menu, choose **Configure Radarr and Sonarr**. Enter both base URLs and any domains to skip. Reload after **Addresses saved**. No API keys are required for add buttons.
 3. Use Tampermonkey’s normal **Check for userscript updates** for the loader. It downloads the same GitHub file in both browsers. A new installation stays idle until configured.
+
+Loader 5.8.14 checks both addresses and the skipped domains in Tampermonkey storage before confirming a save. If the save cannot be verified, reopen **Configure Radarr and Sonarr** to see what was stored before trying again. This menu leaves your separate library connections and API keys unchanged.
 
 For a local copy that uses the same name and namespace, confirm that Tampermonkey offers an update. Existing library URLs are used once as defaults if both are present. If your add-screen URLs differ, set them in **Configure Radarr and Sonarr**. Move custom metadata exclusions into **User excludes** and API permissions into **User domain whitelist** before switching. Older example copies with a different identity have separate storage.
 
-Loader 5.8.13 normally stores one shared core and starts it immediately. When an update is pending, the loader temporarily keeps the last working version, even if several downloads arrive before reload. The next page load tries the update and removes the spare on successful startup. If startup fails, the previous core can still start offline. After that first successful start, a later failure requires a fresh download.
+Loader 5.8.14 normally stores one shared core and starts it immediately. When an update is pending, the loader temporarily keeps the last working version, even if several downloads arrive before reload. The next page load tries the update and removes the spare on successful startup. If startup fails, the previous core can still start offline. After that first successful start, a later failure requires a fresh download.
 
 Background core checks use conditional requests at most once an hour while the core is running. Tampermonkey menu commands can bypass caches for an update check, show the active, cached and temporary rollback versions, and choose how ambiguous IMDb links behave. This makes the GitHub repository a trusted code source, so review repository changes and protect the GitHub account with strong authentication.
 
