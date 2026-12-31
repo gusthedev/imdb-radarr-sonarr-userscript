@@ -114,6 +114,7 @@ test('a fresh browser waits for setup and persists both destinations across upda
     assert.equal(first.requests.length, 0);
     assert.equal(first.storage.size, 0);
     first.answer('Configure Radarr and Sonarr', 'https://movies.invalid/radarr/', 'http://localhost:8989', '.Private.invalid, ');
+    assert.match(first.alerts.at(-1), /Addresses saved\. Reload/);
     const options = { configured: false, storage: first.storage };
     const next = runLoader(options);
     assert.equal(next.context.IMDB_RS_CONFIG.radarrBaseUrl, 'https://movies.invalid/radarr');
@@ -121,6 +122,99 @@ test('a fresh browser waits for setup and persists both destinations across upda
     assert.equal(next.requests.length, 1);
     assert.equal(runLoader({ ...options, hostname: 'tv.private.invalid' }).menus.size, 0);
     assert.equal(runLoader({ configured: false }).requests.length, 0);
+});
+
+const addressMenu = 'Configure Radarr and Sonarr';
+const newAddresses = ['https://movies.invalid/app/', 'https://series.invalid/', '.Skip.invalid, OTHER.invalid'];
+
+for (const initial of [null, profile]) {
+    test(`a silently dropped address save leaves ${initial ? 'existing settings' : 'first setup'} unconfirmed until retry`, () => {
+        const storage = new Map(initial ? [[profileKey, initial]] : []);
+        const h = runLoader({ configured: false, storage });
+        const save = h.context.GM_setValue;
+        h.context.GM_setValue = () => {};
+        h.answer(addressMenu, ...newAddresses);
+        assert.match(h.alerts.at(-1), /could not verify/i);
+        assert.doesNotMatch(h.alerts.at(-1), /Addresses saved|Reload|\.invalid/i);
+        const stale = runLoader({ configured: false, storage: new Map(storage) }).context.IMDB_RS_CONFIG;
+        assert.equal(stale?.radarrBaseUrl, initial?.radarrBaseUrl);
+        assert.equal(stale?.sonarrBaseUrl, initial?.sonarrBaseUrl);
+        h.context.GM_setValue = save;
+        h.answer(addressMenu, ...newAddresses);
+        assert.match(h.alerts.at(-1), /Addresses saved/);
+        const fresh = runLoader({ configured: false, storage: new Map(storage) }).context.IMDB_RS_CONFIG;
+        assert.equal(fresh.radarrBaseUrl, 'https://movies.invalid/app');
+        assert.equal(fresh.sonarrBaseUrl, 'https://series.invalid');
+        assert.deepEqual([...fresh.excludedDomains], ['skip.invalid', 'other.invalid']);
+    });
+}
+
+for (const field of ['radarrBaseUrl', 'sonarrBaseUrl', 'excludedDomains']) {
+    test(`a concurrent change to ${field} during an address save is detected and left intact`, () => {
+        const h = runLoader({ storage: { [profileKey]: profile, 'imdbRs.library.tv.key': 'synthetic-secret' } });
+        const writes = [];
+        h.context.GM_setValue = (key, value) => {
+            writes.push(key);
+            h.storage.set(key, { ...value, [field]: profile[field] });
+        };
+        h.answer(addressMenu, ...newAddresses);
+        assert.match(h.alerts.at(-1), /could not verify/i);
+        assert.doesNotMatch(h.alerts.at(-1), /Addresses saved|\.invalid|synthetic-secret/i);
+        assert.deepEqual(writes, [profileKey], 'no rollback over another tab or writes to library settings');
+        assert.deepEqual(h.storage.get(profileKey)[field], profile[field]);
+        assert.equal(h.storage.get('imdbRs.library.tv.key'), 'synthetic-secret');
+    });
+}
+
+for (const failure of ['initial read', 'conflict check', 'write', 'readback']) {
+    test(`address setup handles a failed ${failure} without leaking storage errors or claiming success`, () => {
+        const h = runLoader({ configured: false });
+        const get = h.context.GM_getValue;
+        let reads = 0, writes = 0;
+        h.context.GM_getValue = (key, fallback) => {
+            if (key === profileKey && ['initial read', 'conflict check', 'readback'][reads++] === failure) {
+                throw new Error('synthetic-secret');
+            }
+            return get(key, fallback);
+        };
+        h.context.GM_setValue = (key, value) => {
+            writes++;
+            if (failure === 'write') throw new Error('synthetic-secret');
+            h.storage.set(key, value);
+        };
+        h.answer(addressMenu, ...newAddresses);
+        assert.equal(h.alerts.length, 1);
+        assert.match(h.alerts[0], /could not (read|verify)/i);
+        assert.doesNotMatch(h.alerts[0], /Addresses saved|Reload|synthetic-secret|\.invalid/i);
+        assert.equal(writes, ['initial read', 'conflict check'].includes(failure) ? 0 : 1);
+        assert.equal(h.storage.has(profileKey), failure === 'readback', 'a committed write must not be undone');
+    });
+}
+
+test('a storage error after committing the profile leaves the new defaults available on retry', () => {
+    const h = runLoader({ configured: false });
+    h.context.GM_setValue = (key, value) => {
+        h.storage.set(key, value);
+        throw new Error('synthetic-secret');
+    };
+    h.answer(addressMenu, ...newAddresses);
+    assert.match(h.alerts.at(-1), /could not verify/i);
+    assert.doesNotMatch(h.alerts.at(-1), /Addresses saved|Nothing saved|synthetic-secret/i);
+    const defaults = [];
+    h.context.window.prompt = (_message, value) => {
+        defaults.push(value);
+        return defaults.length === 3 ? null : value;
+    };
+    h.menus.get(addressMenu)();
+    assert.deepEqual(defaults, ['https://movies.invalid/app', 'https://series.invalid', 'skip.invalid, other.invalid']);
+    assert.equal(h.alerts.length, 1);
+});
+
+test('address verification accepts a round trip with reordered object properties', () => {
+    const h = runLoader({ configured: false });
+    h.context.GM_setValue = (key, value) => h.storage.set(key, Object.fromEntries(Object.entries(value).reverse()));
+    h.answer(addressMenu, ...newAddresses);
+    assert.match(h.alerts.at(-1), /Addresses saved/);
 });
 
 test('address setup is atomic and cannot redirect existing credentials', () => {
